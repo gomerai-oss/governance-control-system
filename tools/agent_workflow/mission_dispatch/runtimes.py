@@ -100,6 +100,10 @@ RUNTIME_ENV: Dict[str, Dict[str, str]] = {"claude-code": {"CLAUDE_CODE_DISABLE_N
 # the proxy alone holds an app's key, never the runtime.
 _SECRET_ENV = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|_PAT$|_KEY(?:_[0-9]+)?$|^SSH_AUTH_SOCK$|^GPG_",
                          re.I)
+# The dispatcher's own description of the job (the workflow's `JOB`, MISSION-DISPATCH-001 Amendment 065). It carries
+# HITL's notes and the last failure record raw, and those reach the agent only through the quarantine in its task
+# (§3j items 1 and 9), never through its environment.
+DISPATCHER_ENV = frozenset({"JOB"})
 
 
 class SandboxError(ValueError):
@@ -244,8 +248,10 @@ def argv_for(runtime: str, checkout: Path, prompt: str, home: Path, binaries: Ma
 
 
 def agent_env(base: Mapping[str, str], checkout: Path, git_dir: Path, empty_dir: Path) -> Dict[str, str]:
-    """The runtime's environment: no GitHub or other credentials, git pinned to the job's own git dir."""
-    env = {k: v for k, v in base.items() if (k in KEEP_ENV and v) or not _SECRET_ENV.search(k)}
+    """The runtime's environment: no GitHub or other credentials, no job description, git pinned to the job's own git
+    dir."""
+    env = {k: v for k, v in base.items()
+           if k not in DISPATCHER_ENV and ((k in KEEP_ENV and v) or not _SECRET_ENV.search(k))}
     for name in [k for k in env if k.startswith("EVIDENCE_")]:  # §3m: the agent never learns where its records are
         del env[name]
     env.update({

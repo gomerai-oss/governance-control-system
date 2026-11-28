@@ -470,6 +470,15 @@ class EnvTests(unittest.TestCase):
             self.assertNotIn(name, env)
         self.assertEqual((env["ANTHROPIC_API_KEY"], env["CURSOR_API_KEY"], env["GIT_CONFIG_GLOBAL"]), ("k", "c", os.devnull))
 
+    def test_v287_agent_env_holds_no_job_description(self):
+        """Amendment 065: `JOB` carries HITL's notes and the failure record raw; the runtime never gets it."""
+        job = json.dumps({"notes": "Note by hitl: NOTE-MARK-5e1", "feedback": "FEEDBACK-MARK-5e1"})
+        env = agent_env({"PATH": "/usr/bin", "HOME": "/home/x", "JOB": job}, Path("/w/checkout"), Path("/w/git"),
+                        Path("/w/empty"))
+        self.assertNotIn("JOB", env)
+        self.assertEqual([k for k, v in env.items() if "MARK-5e1" in v], [])
+        self.assertEqual(env["PATH"], "/usr/bin", "ordinary variables still pass")
+
 
 class GitEnvTests(unittest.TestCase):
     def test_throwaway_checkouts_run_no_background_gc(self):
@@ -527,6 +536,25 @@ class FlowTests(unittest.TestCase):
         pathlib.Path(".mission-dispatch/COMMIT_MSG").write_text("Build demo v2\\n\\nWhy.\\n")
         pathlib.Path(".mission-dispatch/env.json").write_text(json.dumps(sorted(os.environ)))
     """
+
+    def test_v287_the_runtime_never_holds_the_job_description(self):
+        """Amendment 065, end to end: with the workflow's `JOB` in the dispatcher's environment, as the agent job sets
+        it, the runtime's process holds neither the variable nor HITL's notes or the failure record in any variable.
+        The task carries them, through the quarantine."""
+        job = dataclasses.replace(self.job(), notes="Note by hitl: NOTE-MARK-5e1", feedback="FEEDBACK-MARK-5e1")
+        env = {**self.env, "JOB": json.dumps(job.to_dict())}
+        work = self.root / "work"
+        prepare(job, work, self.remote.url, "", env, self.root, "main")
+        run_agent(job, work, env, self.root, timeout=60, binaries=fake_runtime(self.root, """
+            pathlib.Path(".mission-dispatch/env.json").write_text(json.dumps(dict(os.environ)))
+        """))
+        seen = json.loads((work / "checkout" / INBOX_DIR / "env.json").read_text())
+        self.assertNotIn("JOB", seen)
+        self.assertEqual([k for k, v in seen.items() if "MARK-5e1" in v], [])
+        task = (work / "checkout" / runtimes.TASK_FILE).read_text()
+        self.assertIn("NOTE-MARK-5e1", task)
+        self.assertIn("Quarantined text written by HITL", task)
+        self.assertIn("FEEDBACK-MARK-5e1", task)
 
     def test_a2_build_is_published_as_the_agent(self):
         job = self.job()
