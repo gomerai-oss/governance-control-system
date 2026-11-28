@@ -942,6 +942,65 @@ bundle clones on every git version.
 
 Vector 285.
 
+**Amendment 064 (2026-11-27, HITL direction: "yes add the CI job"):** governance's required check runs the full suite,
+once on each PR head.
+- **What was found** (Amendment 063): the suite ran only as a mission's last landing check (Amendment 052), so a
+  hand-built PR merged without it. Governance's required check "Governance Policy Validation" ran the policy checks,
+  the boundary tests and the evidence graph, but no unit test. The bundle bug of Amendment 063 was caught by Core's
+  CI, which does run its suite.
+- **The suite step** (`.github/workflows/policy-ci.yml`): the very command of the landing check,
+  `python3 -m unittest discover -s tools/agent_workflow/tests -t .`, in the required job itself.
+  - **When:** on every event the job runs on, with no condition, and a failing test fails the check.
+  - **Order:** last, after the evidence graph's upload, so a failing test never keeps the graph from the
+    dispatcher's provenance, which reads it from main's push runs.
+  - **Time:** 30 minutes at most, as a landing check (Amendment 052); without it a hung test would hold the job for
+    GitHub's 6 hours.
+- **One run per PR head:** the workflow ran on a push to any branch as well as on the PR, so each PR head had two runs
+  of "Governance Policy Validation". GitHub's documentation does not say which of two same-named runs a required check
+  uses, so a run that skipped the suite could have stood for it. A push now runs it on main only; a PR to main and a
+  run by hand still run it.
+  - **What else relied on branch pushes:** nothing in the tooling reads this check on a branch. The router and the
+    dispatcher read their own check runs, and provenance reads main's push runs only.
+  - **What is no longer checked:** a branch with no PR to main, such as a mission's stage and integration branches.
+    The dispatcher runs the same commands on every A3 as landing checks, and the landing PR to main runs this check.
+  - **Cost:** of the last 100 runs, 53 were pushes to branches other than main. They stop; the suite adds its time
+    to the other 47.
+- **A limit too short for a build:** the suite, run for this amendment, timed out in `test_epap_distribution`. It
+  gave the GCS release build 120 seconds, but the build runs the built tree's own suite (about 105 seconds here,
+  allowed up to `SELF_TEST_TIMEOUT`, 900). Its limit is now `SELF_TEST_TIMEOUT` + 300, the 1200 seconds
+  `test_gcs_release` already allows the same build.
+- **No mission may change it:** `policy-ci.yml` and `config.json` are AUTHORITY paths in the SPEC-002 tables. A test
+  fails if the suite step is missing, conditional, allowed to fail, without a time limit or before the upload, or if
+  a push to a branch runs the workflow again.
+
+Vector 286.
+
+**Amendment 065 (2026-11-28, HITL direction: "fix the leak now as a hand-built pipeline change"):** the job's
+description stays out of the runtime's environment.
+- **What was found** while tracing how HITL's notes reach A2 (for M-AGENT-MEMORY-001): the agent job sets the whole
+  job, `toJSON(matrix.job)`, as the job-level variable `JOB` (`mission-agent.yml`), which the dispatcher reads.
+  - **The leak:** `agent_env` kept every variable whose name does not look like a credential, so `JOB` reached the
+    runtime's process.
+  - **What it carried:** HITL's notes (Amendment 025) and the last failure record, which may quote agent output, raw.
+  - **The rule it broke:** §3j item 1 makes the quarantine the one entry point for such text, and item 9 says it
+    never reaches an agent any other way.
+- **Reach before this amendment:** neither runtime's tools could print the environment.
+  - **Claude Code** has no shell.
+  - **Cursor's shell** is limited to read-only git (`GIT_READONLY_COMMANDS`).
+  - **A runtime with a shell,** as the bench plans (Codex CLI, OpenCode, Aider), could have.
+- **The fix:** `runtimes.DISPATCHER_ENV` names the variables that are the dispatcher's own (`JOB`), and `agent_env`
+  drops them whatever their name. The task, written through the quarantine, is the only way the notes and the failure
+  record reach the agent.
+- **The tests:**
+  - **On `agent_env`:** `JOB` is dropped.
+  - **End to end:** with `JOB` set as the workflow sets it, a stand-in runtime records its whole environment. Neither
+    the variable nor the text of the notes or the failure record is in it, and the task holds both, quarantined.
+
+  Both tests fail on the code before this amendment.
+- **No mission may change it:** `mission_dispatch/` is an AUTHORITY path in the SPEC-002 tables.
+
+Vector 287.
+
 Vector 194.
 
 ## 1. Purpose
@@ -3499,3 +3558,5 @@ merges). After 3 failures in a row the stage is recorded as `BLOCKED` for HITL r
 | 283 | No sandbox can be made; the unshare sandbox; a sandbox that reaches the network; a PR outside the mission flow | The checks are not run and nothing of the repository's code ran, the rest still runs; no network inside and the home hidden, the work directory reachable; refused; NOTHING TO REPLAY (Amendment 062) |
 | 284 | The CLI; an existing work directory, a directory that is no pack, an unknown --checks | Exit 0 and the report on a reproduction, exit 1 naming the first divergence; refused, refused, refused (Amendment 062) |
 | 285 | A plain clone of a pack's bundle; a branch of the bundle's name already in the clone; a pack summoned before its bundle had branches | Every commit is on a branch of the clone and the temporary branches are gone; the summon is refused and the branch untouched; it still replays, REPRODUCED (Amendment 063) |
+| 286 | Governance's required check and its triggers; the suite step missing, conditional, allowed to fail, with no time limit or before the graph's upload; a push to any branch | It runs the landing check's very suite command, last, within 30 minutes; each fails the test; refused: one run per PR head (Amendment 064) |
+| 287 | The runtime's environment, with the workflow's `JOB` set and holding HITL's notes and a failure record | Neither `JOB` nor their text is in it; the task carries both, through the quarantine (Amendment 065) |
