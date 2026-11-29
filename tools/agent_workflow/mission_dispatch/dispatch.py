@@ -139,6 +139,7 @@ _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 CHECKS_JSON_MAX_BYTES = 4 * 1024 * 1024
 REFUSAL_MAX_CHARS = 2000
 LOG_TAIL_LINES, LOG_TAIL_CHARS = 8, 800  # how much of a failed runtime's log its failure record quotes (Amendment 051)
+TRANSCRIPT_FILE = "transcript.jsonl"  # the runtime's stdout, every step as JSON lines (Amendment 066; evidence.transcript)
 # An A2 commit message with this section may hand on an empty build: A3 then confirms the blockers.
 _BLOCKERS_RE = re.compile(r"(?mi)^[\s#>*_`-]*Blockers\s*:")
 # A model login shorter than this is not a real key; checking for it would only cause false refusals.
@@ -1423,9 +1424,13 @@ def run_agent(job: Job, root: Path, environ: Mapping[str, str], home: Path, time
     The runtime's way out is the egress proxy (§3h). With ``run_as`` (required under enforce) it runs as that
     account, which holds only the checkout, its git directory and the gateway's evidence folder for the run;
     ``home`` is then that account's home.
+
+    Its stdout, every step of the run as JSON lines, is the transcript (``TRANSCRIPT_FILE``, Amendment 066): scrubbed
+    like the log, never cut, and kept with the run's evidence chain by the run step's record. Its stderr is the log.
     """
     checkout = Checkout(root)
     log_path = root / "agent.log"
+    transcript_path = root / TRANSCRIPT_FILE
     try:
         bound = None
         if binding_mode == binding.ENFORCE:
@@ -1491,8 +1496,8 @@ def run_agent(job: Job, root: Path, environ: Mapping[str, str], home: Path, time
     problems: List[str] = []
     timed_out = False
     try:
-        with open(log_path, "w", encoding="utf-8") as out:
-            done = subprocess.run(argv, cwd=str(checkout.tree), env=env, stdout=out, stderr=subprocess.STDOUT,
+        with open(log_path, "w", encoding="utf-8") as err, open(transcript_path, "wb") as out:
+            done = subprocess.run(argv, cwd=str(checkout.tree), env=env, stdout=out, stderr=err,
                                   stdin=subprocess.DEVNULL, timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True  # reported below, once the log is scrubbed
@@ -1506,24 +1511,52 @@ def run_agent(job: Job, root: Path, environ: Mapping[str, str], home: Path, time
             remove_cursor_config(checkout.tree)
             binding.remove_cursor_mcp(checkout.tree)
         blast.keep_tail(log_path)
-        scrub(log_path, known_secrets(root, environ))
+        secrets_known = known_secrets(root, environ)
+        scrub(log_path, secrets_known)
+        scrub(transcript_path, secrets_known)  # never cut: the whole run is the evidence (Amendment 066)
     if timed_out:  # the log is scrubbed by now: only then may its end be quoted
-        raise DispatchError(f"{job.runtime} did not finish within {int(timeout)} seconds; {_log_ends(log_path)}")
+        raise DispatchError(f"{job.runtime} did not finish within {int(timeout)} seconds; "
+                            f"{_log_ends(log_path, transcript_path)}")
     if problems:
         raise DispatchError("; ".join(problems))
     if done.returncode != 0:
-        raise DispatchError(f"{job.runtime} exited {done.returncode}; {_log_ends(log_path)}")
+        raise DispatchError(f"{job.runtime} exited {done.returncode}; {_log_ends(log_path, transcript_path)}")
     return log_path
 
 
-def _log_ends(log_path: Path) -> str:
-    """How the runtime's log ends, for its failure record (Amendment 051, dispatcher audit F3): its last non-empty
-    lines, after the log is scrubbed of every secret. The record is agent output: the report job quotes it through
-    the quarantine, on one line."""
+def _read_scrubbed(path: Optional[Path]) -> str:
     try:
-        text = "" if log_path.is_symlink() or not log_path.is_file() else log_path.read_text("utf-8", "replace")
+        return "" if path is None or path.is_symlink() or not path.is_file() else path.read_text("utf-8", "replace")
     except OSError:
-        text = ""
+        return ""
+
+
+def _said(line: str) -> Optional[str]:
+    """What one transcript line says, for a failure record: a ``result`` or ``error`` event's text, a line that is not
+    JSON as it is, and nothing for any other event (a tool call, a message): those are in the transcript."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return line
+    if not isinstance(event, dict):
+        return line
+    for key in ("result", "error", "message") if event.get("type") in ("result", "error") else ("error",):
+        value = event.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict) and isinstance(value.get("message"), str):
+            return value["message"].strip()
+    return None
+
+
+def _log_ends(log_path: Path, transcript_path: Optional[Path] = None) -> str:
+    """How the runtime's output ends, for its failure record (Amendment 051, dispatcher audit F3): the last non-empty
+    lines of what its transcript says (Amendment 066: a result or error event, or a line that is not JSON), then of its
+    log, after both are scrubbed of every secret. The record is agent output: the report job quotes it through the
+    quarantine, on one line."""
+    said = [s for line in _read_scrubbed(transcript_path).splitlines() if line.strip()
+            for s in [_said(line.strip())] if s]
+    text = "\n".join(said) + "\n" + _read_scrubbed(log_path)
     lines = [line.strip() for line in text.splitlines() if line.strip()][-LOG_TAIL_LINES:]
     if not lines:
         return "its log is empty"

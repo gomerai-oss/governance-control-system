@@ -5,8 +5,9 @@ GitHub, what was done for the PR's mission, by whom, under whose approval, and t
 agent produced. The pack is built from three sources and says which each statement rests on:
 
 - **the evidence store** (a clone, read with the evidence reader App): every sealed chain that holds a record of the
-  PR's mission, with its seal, the withdrawals that name them, and the mission's landing attestations, copied byte for
-  byte; and the pinned public evidence keys, so each seal can be checked;
+  PR's mission, with its seal, its agent transcript when it kept one (Amendment 066), the withdrawals that name them,
+  and the mission's landing attestations, copied byte for byte; and the pinned public evidence keys, so each seal can
+  be checked;
 - **git** (a clone with the PR heads fetched): each agent stage's change, regenerated as the dispatcher made it
   (``git diff --binary --no-renames --no-ext-diff --no-textconv <base> <head>``) and proven against the SHA-256 the
   sealed ``dispatch.collect`` record holds; and a git bundle of every commit the pack names, with its history, so the
@@ -35,6 +36,7 @@ from evidence import chain as chain_mod
 from evidence import pack as pack_mod
 from evidence import record as rec_mod
 from evidence import seal as seal_mod
+from evidence import transcript as transcript_mod
 from evidence import verify
 
 SCHEMA = "evidence-pack-v1"
@@ -174,7 +176,7 @@ def summon(store: Path, git: Path, repository: str, pr: int, pulls: Callable[[in
             src = Path(store) / verify.RUNS / name
             dst = out / "evidence" / verify.RUNS / name
             dst.mkdir()
-            for f in (chain_mod.RECORDS, seal_mod.SEAL):
+            for f in (chain_mod.RECORDS, seal_mod.SEAL, transcript_mod.STORED):
                 if (src / f).is_file():
                     shutil.copyfile(src / f, dst / f)
             try:
@@ -330,6 +332,9 @@ def readme(manifest: Mapping) -> str:
              "- `evidence/runs/<chain>/records.jsonl` and `seal.json`: every sealed chain holding a record of the "
              "mission, byte for byte as the evidence store holds them. Each seal is signed with an evidence key in "
              "`evidence/key.json` (Ed25519; the key id is the SHA-256 of the public key).",
+             "- `evidence/runs/<chain>/transcript.jsonl.gz`: an agent run's transcript, every step it took as its "
+             "runtime streamed it (gzip of JSON lines), when the run kept one (MISSION-DISPATCH-001 Amendment 066). "
+             "Its SHA-256 (of the unzipped lines) is in the chain's sealed `dispatch.run` record.",
              "- `evidence/packs/`: the mission's landing attestations (in-toto Statement v1, SLSA Provenance v1, DSSE).",
              "- `changes/<stage>/change.patch`: each agent stage's change, regenerated from git and compared with the "
              "SHA-256 its sealed `dispatch.collect` record holds.",
@@ -359,7 +364,9 @@ def readme(manifest: Mapping) -> str:
               "is the SHA-256 of `{\"run\":\"<chain>\",\"schema\":\"evidence-record-v1\"}` in canonical form).",
               "3. Each `seal.json` signs the chain's head and count with the key in `evidence/key.json`.",
               "4. `git clone repo.bundle repo && cd repo && git diff --binary --no-renames --no-ext-diff --no-textconv "
-              "<base> <head> | sha256sum` gives each stage's sealed `change.patch` digest.", "",
+              "<base> <head> | sha256sum` gives each stage's sealed `change.patch` digest.",
+              "5. `gunzip -c evidence/runs/<chain>/transcript.jsonl.gz | sha256sum` gives the `transcript.jsonl` digest "
+              "in that chain's sealed `dispatch.run` record: the agent's run, step by step.", "",
               "## Replaying it", "",
               "With your own copy of the tooling (GCS, from its public release), and no network: `python3 -m evidence "
               "replay --pack <this directory> --work <a new directory>`. It does again every step of the mission that "

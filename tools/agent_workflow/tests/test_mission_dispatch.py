@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mission_dispatch.dispatch import (
     BOUNDARY_OUT,
+    TRANSCRIPT_FILE,
     CANARY_ENV,
     DispatchError,
     Job,
@@ -1264,21 +1265,26 @@ class FlowTests(unittest.TestCase):
         prepare(job, work, self.remote.url, "", self.env, self.root, "main")
         log = run_agent(job, work, self.env, self.root, timeout=60, binaries=fake_runtime(
             self.root, 'print("ARGV", json.dumps(sys.argv[1:-1]))\npathlib.Path("tools/demo/a.py").write_text("x")'))
-        argv = json.loads(log.read_text().split("ARGV ", 1)[1].splitlines()[0])
+        argv = json.loads((log.parent / TRANSCRIPT_FILE).read_text().split("ARGV ", 1)[1].splitlines()[0])
         self.assertEqual(argv[-2:], ["--model", "sonnet"])
 
-    def test_the_agent_never_receives_the_key_in_its_task_and_its_log_is_scrubbed(self):
+    def test_the_agent_never_receives_the_key_in_its_task_and_its_transcript_is_scrubbed(self):
         env = {**self.env, "ANTHROPIC_API_KEY": self.KEY}
         job = self.job()
         work = self.root / "work"
         prepare(job, work, self.remote.url, "", env, self.root, "main")
         log = run_agent(job, work, env, self.root, timeout=60, binaries=fake_runtime(
-            self.root, 'print("key is", os.environ["ANTHROPIC_API_KEY"])\npathlib.Path("tools/demo/a.py").write_text("x")'))
-        text = log.read_text()
+            self.root, 'print("key is", os.environ["ANTHROPIC_API_KEY"])\n'
+                       'print("on stderr", os.environ["ANTHROPIC_API_KEY"], file=sys.stderr)\n'
+                       'pathlib.Path("tools/demo/a.py").write_text("x")'))
+        transcript = log.parent / TRANSCRIPT_FILE
+        text = transcript.read_text()
         self.assertNotIn(self.KEY, text)
         self.assertIn("key is ***", text)
-        scrub(log, [])  # no logins: nothing to do
-        self.assertEqual(log.read_text(), text)
+        self.assertNotIn(self.KEY, log.read_text())
+        self.assertIn("on stderr ***", log.read_text(), "stderr is the log, scrubbed the same way")
+        scrub(transcript, [])  # no logins: nothing to do
+        self.assertEqual(transcript.read_text(), text)
 
     def test_each_run_gets_a_fresh_canary_and_a_change_carrying_it_is_refused(self):
         job = self.job()
@@ -1552,7 +1558,7 @@ class BlastRadiusTests(unittest.TestCase):
                 import resource
                 print("LIMITS", resource.getrlimit(resource.RLIMIT_NOFILE)[0], resource.getrlimit(resource.RLIMIT_FSIZE)[0])
             """))
-        self.assertIn(f"LIMITS {blast.MAX_OPEN_FILES} {blast.MAX_FILE_BYTES}", log.read_text())
+        self.assertIn(f"LIMITS {blast.MAX_OPEN_FILES} {blast.MAX_FILE_BYTES}", (log.parent / TRANSCRIPT_FILE).read_text())
 
     def test_claude_code_is_capped_in_turns(self):
         argv = argv_for(CLAUDE_CODE, self.root / "checkout", "p", self.root)
@@ -1692,7 +1698,7 @@ class AgentEgressTests(unittest.TestCase):
                 s.sendall(b"GET http://example.invalid/ HTTP/1.1\\r\\n\\r\\n")
                 print("PROXY SAID", s.recv(200).split(b"\\r\\n")[0].decode())
         """))
-        text = log.read_text()
+        text = (log.parent / TRANSCRIPT_FILE).read_text()
         self.assertIn(f"NO_PROXY {blast.LOOPBACK_NO_PROXY} True", text,
                       "the runner's NO_PROXY is replaced by loopback only; every proxy variable is set")
         self.assertIn("NONESSENTIAL 1", text, "Claude Code sends no telemetry (AST-5.4)")

@@ -25,6 +25,7 @@ from evidence import pack as pack_mod
 from evidence import record as rec_mod
 from evidence import seal as seal_mod
 from evidence import store as store_mod
+from evidence import transcript as transcript_mod
 from evidence import verify
 
 SEAL_KEY_ENV = "EVIDENCE_SEAL_KEY"
@@ -126,8 +127,14 @@ def seal_runs(chains: Path, seed: bytes, keys: Mapping[str, str], store: "store_
         doc = seal_mod.make(run, head, len(records), {}, time, seed)
         message = f"Seal {run}: {len(records)} records"
         records_bytes, seal_bytes = (directory / chain_mod.RECORDS).read_bytes(), dump(doc)
+        # The agent's transcript, which verify_run has just matched to its sealed record (Amendment 066): stored
+        # with the records and before the seal, so a sealed run always has it.
+        kept = directory / transcript_mod.STORED
+        transcript_bytes = kept.read_bytes() if transcript_mod.named(records) else None
         try:
             store.add(f"{store_mod.RUNS}/{run}/{chain_mod.RECORDS}", records_bytes, message)
+            if transcript_bytes is not None:
+                store.add(f"{store_mod.RUNS}/{run}/{transcript_mod.STORED}", transcript_bytes, message)
             if resume and store.holds(f"{store_mod.RUNS}/{run}/{seal_mod.SEAL}"):
                 out["sealed"].append(run)  # sealed by an earlier sweep that stopped part way: its records are stored
                 out["prs"] += _published(records, run)
@@ -135,9 +142,9 @@ def seal_runs(chains: Path, seed: bytes, keys: Mapping[str, str], store: "store_
         except EvidenceError as exc:
             out["refused"].append({"run": run, "reason": str(exc)})
             continue
-        pending.append((run, records, records_bytes, seal_bytes, message))
+        pending.append((run, records, records_bytes, transcript_bytes, seal_bytes, message))
     everything: Optional[List[dict]] = None
-    for run, records, records_bytes, seal_bytes, message in pending:
+    for run, records, records_bytes, transcript_bytes, seal_bytes, message in pending:
         not_landed: List[dict] = []
         packs: List[str] = []
         try:
@@ -159,6 +166,8 @@ def seal_runs(chains: Path, seed: bytes, keys: Mapping[str, str], store: "store_
             if worm is not None:  # before the store's seal: a chain the bucket refused stays unsealed, so the next
                 # sweep names its run again and copies it (Amendment 049)
                 worm.put(f"{store_mod.RUNS}/{run}/{chain_mod.RECORDS}", records_bytes)
+                if transcript_bytes is not None:
+                    worm.put(f"{store_mod.RUNS}/{run}/{transcript_mod.STORED}", transcript_bytes)
                 worm.put(f"{store_mod.RUNS}/{run}/{seal_mod.SEAL}", seal_bytes)
             store.add(f"{store_mod.RUNS}/{run}/{seal_mod.SEAL}", seal_bytes, message)
         except EvidenceError as exc:

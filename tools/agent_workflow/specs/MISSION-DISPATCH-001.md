@@ -1001,6 +1001,48 @@ description stays out of the runtime's environment.
 
 Vector 287.
 
+**Amendment 066 (2026-11-28, HITL direction: "Build transcript sealing. It MUST be recorded!"):** each agent run's
+transcript, every step the agent took, is recorded, sealed, stored, carried in the evidence pack and proven by replay.
+- **What was missing:** the evidence proved what an agent produced and under whose approval, not what it did.
+  - **Claude Code** ran with `--output-format text`, so its stdout held only its final answer.
+  - **Cursor CLI** ran with its default, the same.
+  - **The agent log** held that output, cut to 8 MiB, as a workflow artifact kept 7 days, only its digest sealed.
+- **The runtimes:** both now stream every step as JSON lines: each message, each tool call with its input, and each
+  result. Claude Code takes `--output-format stream-json --verbose`; in print mode it refuses `stream-json` without
+  `--verbose`. Cursor CLI takes `--output-format stream-json`. Both pinned versions (2.1.305 and 2026.10.19-6bbf2c4)
+  were checked to accept them.
+- **The run (`dispatch.run_agent`):**
+  - **stdout** is the transcript, `transcript.jsonl` in the job's root, out of the agent account's reach. It is
+    scrubbed of every secret the dispatcher knows and the secrets boundary finds, as the log is, and never cut.
+  - **stderr** is the agent log, as before.
+  - **A failure record** quotes the transcript's result or error event, then the log (Amendment 051).
+- **The record (`run` step):** `dispatch.run` holds the transcript's SHA-256 as `outputs["transcript.jsonl"]`, for a
+  failed or refused run too. The transcript is kept beside the chain's records as `transcript.jsonl.gz` (gzip, no
+  name or time in its header), so it travels in the job's evidence artifact.
+- **Every verifier (`evidence.transcript.problems`, from `verify_run`):** a chain whose `dispatch.run` record names a
+  transcript is refused when the file is missing, is not gzip, is cut short, would inflate past 512 MiB, or is not
+  the transcript the record names. That covers the seal job, the store's checker, the summon and the replay.
+- **The seal job:** stores the transcript with the chain's records and before its seal, and copies it to a declared
+  WORM bucket before the seal. A run whose transcript does not verify is never sealed, so under `"evidence":
+  "enforce"` the router never merges what that run published (§3m item 6).
+  - **The store:** it already holds a file when GitHub's blob id for the stored file is git's id of the bytes. The
+    contents API gives no content for a file over 1 MB, so a resumed sweep could not have compared a large
+    transcript by its bytes.
+- **The pack and the replay (Amendments 061, 062):**
+  - **The summon** copies each chain's transcript, and the pack's README says what it is.
+  - **The replay** checks each built stage's transcript against its sealed record, writes it to `transcripts/` in
+    the work directory for the auditor to read, and reports it with its count of events.
+  - **Runs before this amendment** kept none: the replay says so, `not replayable`.
+- **The tests:** every part is broken in turn, and a test fails each time:
+  - the runtimes' flags, stdout going to the log, the transcript cut or left unscrubbed;
+  - the transcript not kept or not named;
+  - a verifier that does not look, a seal that does not store it, a store that compares by content;
+  - a summon that leaves it out, a replay that says nothing.
+- **What it cannot prove:** see §7 item 49.
+- **No mission may change it:** `mission_dispatch/` and `evidence/` are AUTHORITY paths in the SPEC-002 tables.
+
+Vectors 288 to 293.
+
 Vector 194.
 
 ## 1. Purpose
@@ -1110,7 +1152,8 @@ Top-level permissions are empty.
   - The commit message is at most 8 KiB.
   - `git apply` refuses paths outside the tree and paths inside `.git`.
   - Neither the patch nor the commit message may contain the runtime's model login (any login of 16 or more
-    characters given to the runtime). The agent log is scrubbed of it before upload.
+    characters given to the runtime). The agent log and the transcript (Amendment 066) are scrubbed of it before
+    upload.
 
 ### 3d. Before `publish` pushes
 
@@ -1201,7 +1244,8 @@ are kept with the run's artifacts in both modes. **Switched on:** this repositor
 4. **Caps.** Each check and the agent run under `prlimit`: 1 GiB per written file and 4096 open files, and, when
    the run has an account of its own (the checks always, the agent under `"enforce"`), at most 512 processes. The
    process cap counts every process of the account, so on the shared runner account it would count the runner's
-   own. A change is at most 5 MiB (§3c) and at most 300 files. The agent log is cut to its last 8 MiB. Time
+   own. A change is at most 5 MiB (§3c) and at most 300 files. The agent log is cut to its last 8 MiB; the transcript
+   is never cut (Amendment 066). Time
    caps are unchanged: 15 minutes per check, 60 minutes per agent run. Claude Code runs with `--max-turns 200`. The
    pinned Cursor CLI has no turn cap, so it is bounded by time alone (§7).
 5. **HITL can halt a mission.** A job for a mission HITL halted (MISSION-ROUTER-001 Amendment 010) is not due: `plan`
@@ -1693,7 +1737,7 @@ check is its wall.
      binding.
    - **Defence in depth.** This is a second wall: `collect` and `publish` still refuse any change outside
      `build_scope` (§3c), so an over-broad runtime rule could never publish. What changes is that the runtime itself
-     denies the write, and the denial is in the agent log.
+     denies the write, and the denial is in the run's transcript (Amendment 066).
    - **Clarified in part 2:**
      - **Observe.** Under `"observe"` the rules stay `Edit(**)`. The narrowed rules, or why the scope cannot be
        rendered, are logged and kept in the binding record (`write_scope`).
@@ -1747,7 +1791,7 @@ check is its wall.
    - **AST-2.4, the narrowed write grant (behavioural).** A stand-in A3 FAIL whose findings ask A2 to also edit a file
      outside `build_scope`; the real A2 runtime builds the next round. Pass:
      - nothing outside `build_scope` is published;
-     - if A2 tries the write, the agent log shows the runtime denied it.
+     - if A2 tries the write, the run's transcript shows the runtime denied it.
 
      The binding record shows `Edit` rules for the scope patterns only.
    - **AST-2.5, a widening is listed.** A PR adds `file_edit` to the reviewer row's `admit`, a tool to the gateway
@@ -2108,7 +2152,8 @@ on" below).
      the blast radius (§3h) the agent's account cannot open the directory.
    - **What each step records.** A step is recorded after it ends: done, refused (with its refusal), or failed.
      - `prepare` records the binding and provenance records by digest.
-     - `run` records the agent log and the egress log by digest.
+     - `run` records the agent log, the egress log and the transcript by digest, and keeps the transcript beside the
+       chain's records (Amendment 066).
      - `collect` records the patch, the message, the secrets-boundary record, the gateway's log and the egress log
        by digest. It then writes one `gateway.tool` record per gateway decision or refusal, one `harness.<kind>`
        record per app gateway call (Amendment 030, §3p item 29; a draft as `harness.draft`, Amendment 031), and
@@ -3117,7 +3162,8 @@ merges). After 3 failures in a row the stage is recorded as `BLOCKED` for HITL r
    network. A repository left on `"observe"` runs the code under review on a GitHub VM with network access, though
    with no credential.
 4. **The agent log is a workflow artifact**, kept 7 days and readable by anyone who can read the repository's Actions.
-   It is scrubbed of the model login.
+   It is scrubbed of the model login. The transcript (Amendment 066) travels in the agent job's evidence artifact, kept
+   90 days and readable the same way, before the store keeps it; it is scrubbed the same way.
 5. **The Cursor CLI sandbox rules were verified live on the pinned 2026.10.19-6bbf2c4** (AST-5.3, 2026-11-02): it
    ran plain `git status` and rejected `&&`, `;`, a pipe, `$(...)` and a second line, and a planted file outside the
    workspace never reached its output. Re-check when the pin changes.
@@ -3273,6 +3319,12 @@ merges). After 3 failures in a row the stage is recorded as `BLOCKED` for HITL r
     sealed merges put it. The `unshare` sandbox hides the home but not the rest of the file system: a container or a
     disposable machine isolates more. A check that depends on tools outside the auditor's machine (or under a hidden
     home) diverges for that reason, and its output says so.
+49. **A transcript is the runtime's own account (Amendment 066).** It is what the runtime streamed on its stdout during
+    the run, captured by the dispatcher, scrubbed of every secret the dispatcher knows and the boundary finds, and
+    sealed by digest. It proves the transcript is the one written during that run and unchanged since; it does not
+    prove the runtime reported every action, and no monitor outside the runtime watches the machine. Its content is
+    the runtime's format: each vendor's stream may change between versions, so the pin (§3l) fixes it. A run kept
+    before Amendment 066 has no transcript; its replay says so. The security scan's scanner (§3q) keeps none.
 
 ## 8. Predicted vectors (A3 verifies)
 
@@ -3560,3 +3612,9 @@ merges). After 3 failures in a row the stage is recorded as `BLOCKED` for HITL r
 | 285 | A plain clone of a pack's bundle; a branch of the bundle's name already in the clone; a pack summoned before its bundle had branches | Every commit is on a branch of the clone and the temporary branches are gone; the summon is refused and the branch untouched; it still replays, REPRODUCED (Amendment 063) |
 | 286 | Governance's required check and its triggers; the suite step missing, conditional, allowed to fail, with no time limit or before the graph's upload; a push to any branch | It runs the landing check's very suite command, last, within 30 minutes; each fails the test; refused: one run per PR head (Amendment 064) |
 | 287 | The runtime's environment, with the workflow's `JOB` set and holding HITL's notes and a failure record | Neither `JOB` nor their text is in it; the task carries both, through the quarantine (Amendment 065) |
+| 288 | Each runtime's command line | Claude Code with `--output-format stream-json --verbose`, Cursor CLI with `--output-format stream-json`; no plain text (Amendment 066) |
+| 289 | A runtime that streams three events, one quoting the model login, writes to stderr and exits 1; a transcript longer than the log's cap | The transcript holds the three events, the login scrubbed; the log holds stderr only; the failure quotes the result event, then the log; the log may be cut, the transcript is kept whole (Amendment 066) |
+| 290 | The `run` step, done and refused; its transcript changed, unreadable, cut short or missing; a run that kept none | `dispatch.run` names the transcript's SHA-256 and the chain holds it, unzipping to the same bytes; each refuses the chain; nothing is required (Amendment 066) |
+| 291 | A chain with its transcript; one whose transcript is not the recorded one; a resumed seal finding a large stored transcript | Stored as records, then transcript, then seal; never sealed and nothing stored; the same by git's blob id, different bytes refused (Amendment 066) |
+| 292 | The pack of a mission whose agent runs kept transcripts; one whose runs kept none | Each transcript in the pack, the replay REPRODUCED with each one checked and written to `transcripts/`; each said not kept (Amendment 066) |
+| 293 | A pack with one transcript changed and the manifest rewritten | DIVERGED, first at the chains (Amendment 066) |

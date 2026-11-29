@@ -17,7 +17,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from evidence import producer, replay, sealer, store, summon
+from evidence import producer, replay, sealer, store, summon, transcript
 from evidence.producer import text_digest
 
 from tests.test_evidence_pack import ListingStore, key
@@ -31,7 +31,19 @@ CHECK = "python3 check.py"
 LANDING = "python3 landing.py"
 REGISTRY = ("| Role | App ID | Installation ID | Status | Account ID |\n|---|---|---|---|---|\n"
             "| a1 | 1 | 11 | ACTIVE | 101 |\n| a2 | 2 | 12 | ACTIVE | 102 |\n| a3 | 3 | 13 | ACTIVE | 103 |\n")
-OFFLINE = {"sandbox_mode": "offline", "probe": lambda prefix: False}  # the test's checks are its own small scripts
+OFFLINE = {"sandbox_mode": "offline", "probe": lambda prefix: False}
+
+
+def TRANSCRIPT(role: str) -> str:
+    """A runtime's stream-json transcript, in the shape Claude Code writes it."""
+    return "\n".join(json.dumps(e) for e in (
+        {"type": "system", "subtype": "init", "model": "example-model", "tools": ["Read", "Edit"]},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read",
+                                                        "input": {"file_path": "app/x.txt"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "one"}]}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit",
+                                                        "input": {"file_path": "app/x.txt", "new_string": "two"}}]}},
+        {"type": "result", "subtype": "success", "result": f"{role} done"})) + "\n"  # the test's checks are its own small scripts
 
 
 def sha(data: bytes) -> str:
@@ -49,7 +61,8 @@ class Mission:
     """M-DEMO-001 from start to landing. ``wants`` is what check.py accepts in app/x.txt; ``approver`` approves the
     plan; ``outside`` is a file A2 also changes."""
 
-    def __init__(self, test, wants="two\n", approver=(HITL, HITL_ID), outside=None):
+    def __init__(self, test, wants="two\n", approver=(HITL, HITL_ID), outside=None, transcripts=False):
+        self.transcripts = transcripts  # each agent run keeps its transcript (Amendment 066)
         tmp = tempfile.TemporaryDirectory()
         test.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -188,6 +201,13 @@ class Mission:
                      reason="image ubuntu24 20261120.1; Linux X64; python 3.12.3; git 2.51.0",
                      outputs={"environment": text_digest("x")}, **common)
         a = producer.Recorder(chains / f"gh-{run}-1-agent-{lane}", f"gh-{run}-1-agent-{lane}")
+        if self.transcripts:  # as the run step records it (Amendment 066)
+            steps = TRANSCRIPT(role).encode()
+            source = self.root / f"transcript-{role}.jsonl"
+            source.write_bytes(steps)
+            transcript.keep(source, a.chain.path.parent)
+            a.record(actor="mission-dispatch", account_id=None, action="dispatch.run", result="done", commit=base,
+                     outputs={transcript.NAME: sha(steps)}, **common)
         a.record(actor="mission-dispatch", account_id=None, action="dispatch.collect", result="done", commit=base,
                  outputs={"change.patch": sha(patch)}, **common)
         p = producer.Recorder(chains / f"gh-{run}-1-publish-{lane}", f"gh-{run}-1-publish-{lane}")

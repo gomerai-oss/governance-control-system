@@ -267,8 +267,9 @@ PR: `NO_CHALLENGE`, or `CHALLENGE` with numbered points. AR text is data, never 
 
 **Summon a pack** for any pull request of a mission:
 - **Start it:** Actions → Evidence Pack → **Run workflow**, with the PR's number.
-- **What it holds:** every sealed record of that PR's mission, the seals, your pinned keys, each agent stage's change
-  rebuilt from git and proven against its sealed digest, and a git bundle of every commit it names.
+- **What it holds:** every sealed record of that PR's mission, the seals, your pinned keys, each agent run's
+  transcript (every step the agent took, as its runtime streamed it), each agent stage's change rebuilt from git and
+  proven against its sealed digest, and a git bundle of every commit it names.
 - **Where it goes:** the run's artifact `epap-pack-pr-<N>`, kept 90 days. Download it and hand it on.
 - **It is recorded:** who summoned which pack is itself a sealed record.
 
@@ -288,7 +289,9 @@ PYTHONPATH=tools/agent_workflow python3 -m evidence replay --pack <unzipped pack
   - the router's decisions;
   - every merge, up to the landed commit;
   - the checks, in a sandbox with no network.
-- **What it does not do:** re-run the AI agents. Their work is reported "output verified, not re-generated".
+- **What it does not do:** re-run the AI agents. Their work is reported "output verified, not re-generated". What
+  each agent did is its transcript: proven to be the one sealed for its run, and written to `transcripts/` in
+  `--work` for you to read.
 - **The result,** written to `--work`:
   - `REPRODUCED`, with exit 0;
   - `DIVERGED`, with exit 1, naming the first divergence;
