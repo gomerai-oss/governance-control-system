@@ -165,8 +165,12 @@ def _require(condition: bool, message: str) -> None:
         raise MissionInputError(message)
 
 
+JSON_MAX_CHARS = 65536  # the whole of mission.json, a verdict or a challenge round, whatever its fields hold
+
+
 def _load_json(text: Any, label: str) -> dict:
-    _require(isinstance(text, str) and len(text) <= 65536, f"{label}: missing or too large")
+    _require(isinstance(text, str) and len(text) <= JSON_MAX_CHARS,
+             f"{label}: missing, or over {JSON_MAX_CHARS} characters")
     try:
         data = json.loads(text)
     except ValueError as exc:

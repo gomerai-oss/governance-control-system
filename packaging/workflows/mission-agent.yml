@@ -626,15 +626,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Hand an out-of-compute record to the report job (pipeline queue)
-        if: always() && steps.due.outputs.due == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: capacity-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
-          path: ${{ steps.blast.outputs.root }}/capacity.json
-          if-no-files-found: ignore
-          retention-days: 1
-
       - name: Keep this job's evidence chain (MISSION-DISPATCH-001 §3m; the store replaces this in part 4)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -792,13 +783,6 @@ jobs:
           echo "EVIDENCE_DIR=$RUNNER_TEMP/evidence" >> "$GITHUB_ENV"
           echo "EVIDENCE_RUN=gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-report-$LANE" >> "$GITHUB_ENV"
 
-      - name: Fetch an out-of-compute record
-        continue-on-error: true  # none unless the runtime ran out of compute; the run is then reported as a failure
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: capacity-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
-          path: ${{ runner.temp }}/capacity
-
       - name: Fetch the publisher job's record (Amendment 054)
         continue-on-error: true  # none unless this seat's App could not mint its token
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -838,7 +822,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
-          python3 -m mission_dispatch report --repo "$GITHUB_REPOSITORY" --capacity "$RUNNER_TEMP/capacity/capacity.json"
+          python3 -m mission_dispatch report --repo "$GITHUB_REPOSITORY"
           --refusal "$RUNNER_TEMP/refusal-collect/refusal.txt" --refusal "$RUNNER_TEMP/refusal-publish/refusal.txt"
           --drafts "$RUNNER_TEMP/drafts/app-drafts.json" --not-started "$RUNNER_TEMP/not-started/not-started.txt"
           --refusal "$RUNNER_TEMP/cannot-publish/refusal.txt"
