@@ -28,7 +28,9 @@ and compares each result with what was sealed:
 
 What an AI agent produced (A2's build, A3's review, AR's challenge) cannot be generated again byte for byte. Each is
 reported ``output verified, not re-generated``: it is proven to be exactly what was sealed and what landed, and the
-gates accept it, but the agent's run is not repeated.
+gates accept it, but the agent's run is not repeated. What the agent did in its run, step by step, is its transcript
+(Amendment 066): each one the pack holds is proven to be the one its sealed ``dispatch.run`` record names, and is
+written to ``transcripts/`` in the work directory for the auditor to read.
 
 The report names each step's result: ``reproduced``, ``diverged`` (with what differs), ``not replayable`` (with why), and
 the first divergence. A replay never writes outside its work directory and never uses the network.
@@ -52,6 +54,7 @@ from evidence import pack as pack_mod
 from evidence import record as rec_mod
 from evidence import seal as seal_mod
 from evidence import summon
+from evidence import transcript as transcript_mod
 from evidence import verify
 
 SCHEMA = "evidence-replay-v1"
@@ -466,11 +469,42 @@ def _mission(pack: Path, manifest: Mapping, mission: str, git: _Git, chains: Map
         if checks != "none":
             _checks(git, work, mission, plan, built, checks, sandbox_mode, keep_home, timeout, probe, environ, r,
                     report, live, history)
+    _transcripts(pack, work, stages, lanes, built, r)
     for b in built:
         r.add(f"{b['role']} round {b['round']}: the agent's work", OUTPUT_VERIFIED,
               f"{b['agent'] or 'the agent'} ({b['runtime'] or 'runtime not named'}) made PR #{b['pr']}: an AI agent's run "
               "cannot be repeated byte for byte, so it is not; what it produced is proven above to be exactly what "
               "was sealed and published, and the gates accept it")
+
+
+def _transcripts(pack: Path, work: Path, stages: List[dict], lanes: Mapping[str, List[dict]], built: List[dict],
+                 r: _Report) -> None:
+    """Each built stage's transcript (Amendment 066): what its agent did, step by step. Its chain verified above,
+    which matches the transcript to the digest its sealed ``dispatch.run`` record holds; here it is written out for the
+    auditor and counted."""
+    for b in built:
+        name = f"{b['role']} round {b['round']} ({b['run']}): the agent's steps"
+        s = next((x for x in stages if (x["role"], x["round"], x["run"]) == (b["role"], b["round"], b["run"])), None)
+        agent = next((n for n in (s or {}).get("chains", []) if (m := summon._LANE.fullmatch(n)) and m.group(3) == "agent"),
+                     None)
+        if agent is None or not transcript_mod.named(lanes.get(agent) or []):
+            r.add(name, NOT_REPLAYABLE, "its run kept no transcript (agent transcripts are kept from "
+                                        "MISSION-DISPATCH-001 Amendment 066 on)")
+            continue
+        try:
+            data = transcript_mod.unpack((pack / "evidence" / verify.RUNS / agent / transcript_mod.STORED).read_bytes())
+        except (OSError, ValueError) as exc:
+            r.add(name, DIVERGED, f"its transcript cannot be read: {exc}")
+            continue
+        if transcript_mod.digest(data) not in transcript_mod.named(lanes[agent]):
+            r.add(name, DIVERGED, "its transcript is not the one its sealed dispatch.run record names")
+            continue
+        out = work / "transcripts" / f"{b['role']}-r{b['round']}-{b['run']}.jsonl"
+        out.parent.mkdir(exist_ok=True)
+        out.write_bytes(data)
+        r.add(name, REPRODUCED, f"its transcript ({transcript_mod.events(data)} events, every step as its runtime "
+                                f"streamed it) is exactly the one its sealed dispatch.run record names; it is in "
+                                f"{out.relative_to(work).as_posix()}")
 
 
 def _github(pack: Path, manifest: Mapping) -> Dict[int, dict]:

@@ -48,6 +48,7 @@ from router_spec002.policy import load_tables, normalize_path
 from . import binding, blast, login, perform, permissions, provenance, quarantine, registry, secscan, supply_chain
 from .workspace import git_env
 from evidence import producer as evidence_producer
+from evidence import transcript as transcript_mod
 from mcp_gateway import app_gateway as mcp_app_gateway
 from .runtimes import BINARIES
 from .dispatch import (
@@ -58,6 +59,7 @@ from .dispatch import (
     PATCH_FILE,
     REFUSAL_MAX_CHARS,
     RESULT_FILE,
+    TRANSCRIPT_FILE,
     DispatchError,
     key_problems,
     busy_lanes,
@@ -1111,7 +1113,14 @@ def record_step(recorder, args, result: str, reason: str) -> None:
         if job.notes:  # HITL's notes the agent was given (Amendment 025), by digest
             outputs["hitl_notes"] = evidence_producer.text_digest(job.notes)
     elif step == "run":
-        outputs = evidence_producer.file_digests(root, ["agent.log", blast.EGRESS_LOG])
+        outputs = evidence_producer.file_digests(root, ["agent.log", blast.EGRESS_LOG, TRANSCRIPT_FILE])
+        if TRANSCRIPT_FILE in outputs and recorder.chain is not None:
+            # Beside the chain's records, so the seal job stores it with them (Amendment 066). A transcript that
+            # could not be kept is still named: every verifier then refuses the chain, so the run is never sealed.
+            try:
+                transcript_mod.keep(root / TRANSCRIPT_FILE, recorder.chain.path.parent)
+            except OSError as exc:
+                _log(f"::warning::evidence: the transcript could not be kept with the chain: {exc}")
     elif step == "collect":
         out = Path(args.out)
         outputs = evidence_producer.file_digests(out, [PATCH_FILE, MESSAGE_OUT, BOUNDARY_OUT, RESULT_FILE,

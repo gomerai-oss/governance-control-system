@@ -156,7 +156,7 @@ def claude_argv(checkout: Path, prompt: str, home: Path, binary: str = "claude",
     ]
     return [
         binary, "-p",
-        "--output-format", "text",
+        "--output-format", "stream-json", "--verbose",  # every step, as JSON lines: the transcript (Amendment 066)
         "--permission-mode", "dontAsk",
         "--permission-prompts", "none",
         "--max-turns", str(CLAUDE_MAX_TURNS),
@@ -214,6 +214,7 @@ def cursor_argv(checkout: Path, prompt: str, binary: str = "agent", model: str =
                 bound: Optional[Bound] = None) -> List[str]:
     approve = ("--approve-mcps",) if bound is not None and (bound.mcp_tools or bound.app_mcp_tools) else ()
     return [binary, "-p", "--trust", *approve, "--workspace", _safe(checkout),
+            "--output-format", "stream-json",  # every step, as JSON lines: the transcript (Amendment 066)
             *(("--model", model) if model else ()), prompt]
 
 

@@ -24,8 +24,8 @@ from unittest import mock
 
 from egress import proxy
 from mission_dispatch import blast, login
-from mission_dispatch.dispatch import (DispatchError, Job, collect, model_login_plan, plan, prepare, run_agent,
-                                       scan_login_plan)
+from mission_dispatch.dispatch import (TRANSCRIPT_FILE, DispatchError, Job, collect, model_login_plan, plan, prepare,
+                                       run_agent, scan_login_plan)
 from mission_router.router import load_config
 from mission_router.state import AWAIT_A2
 
@@ -368,7 +368,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_enforced_the_runtime_holds_only_a_stand_in(self):  # vector 81; AST-1.6
         log, egress = self.enforce()
-        text = log.read_text()
+        text = (log.parent / TRANSCRIPT_FILE).read_text()
         state = login.read_state(self.work)
         self.assertEqual((state["placement"], state["kind"]), ("proxy", "api_key"))
         self.assertIn("KEY None", text, "the login is not in the runtime's environment")
@@ -384,8 +384,8 @@ class PlacementTests(unittest.TestCase):
         log, egress = self.run_agent(self.SHOW)
         state = login.read_state(self.work)
         self.assertEqual((state["placement"], state["readiness"]), ("runtime", OK))
-        self.assertIn("KEY ***", log.read_text(), "the runtime keeps its login (scrubbed from the log)")
-        self.assertIn("BASE None", log.read_text())
+        self.assertIn("KEY ***", (log.parent / TRANSCRIPT_FILE).read_text(), "the runtime keeps its login (scrubbed from its transcript)")
+        self.assertIn("BASE None", (log.parent / TRANSCRIPT_FILE).read_text())
         self.assertFalse(egress.exclusive)
         self.assertEqual(len(self.readiness_calls), 1)
 
@@ -397,7 +397,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_observed_a_failed_readiness_is_recorded_only(self):  # vector 87
         log, _ = self.run_agent("print('RAN')", ready={"ok": False, "status": 401, "reason": "HTTP 401"})
-        self.assertIn("RAN", log.read_text())
+        self.assertIn("RAN", (log.parent / TRANSCRIPT_FILE).read_text())
         self.assertEqual(login.read_state(self.work)["readiness"]["status"], 401)
 
     def test_enforced_needs_blast_radius_enforced(self):  # vector 86

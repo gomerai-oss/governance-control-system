@@ -1,6 +1,7 @@
 """The evidence store (§3m item 3; part 4): a repository of its own, written by its own App, that only ever gains files.
 
-A sealed run is stored as ``runs/<run>/records.jsonl`` and ``runs/<run>/seal.json``. Files are added through the
+A sealed run is stored as ``runs/<run>/records.jsonl`` and ``runs/<run>/seal.json``, with the agent's transcript
+``runs/<run>/transcript.jsonl.gz`` when its run kept one (Amendment 066). Files are added through the
 contents API without a ``sha``, which GitHub refuses when the file exists: a stored file is never replaced. A re-run
 that would store the same bytes again is a no-op; different bytes are refused. The store's branch protection
 (no force-push, no deletion) keeps its history, and ``evidence verify --store-history`` checks every stored file was
@@ -17,6 +18,13 @@ from typing import Callable, Dict, List, Optional
 from evidence import EvidenceError
 
 RUNS = "runs"
+
+
+def blob_id(data: bytes) -> str:
+    """git's id for a file holding ``data``: what GitHub's contents API reports as the stored file's ``sha``."""
+    import hashlib
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
 PACKS = "packs"  # the landing attestations (§3m item 2): kept like runs, added once and never changed
 
 
@@ -49,8 +57,10 @@ class Store:
         from mission_router.github import GitHubError
         existing = self._existing(path)
         if existing is not None:
-            held = base64.b64decode(existing.get("content") or "")
-            if held == data:
+            # By git's own blob id too: the contents API leaves "content" empty for a file over 1 MB (a transcript
+            # can be one).
+            held = existing.get("content") or ""
+            if existing.get("sha") == blob_id(data) or (held and base64.b64decode(held) == data):
                 return "same"
             raise EvidenceError(f"{path} is already stored with different content; a stored file is never replaced")
         try:
