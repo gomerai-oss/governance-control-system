@@ -93,15 +93,49 @@ WORKFLOW = "mission-agent.yml"
 UNFINISHED = ("queued", "in_progress", "waiting", "pending", "requested")
 
 
-def live_survey(gh: GitHub, log: Callable[[str], None], only: Optional[str] = None) -> Tuple[Survey, MissionRouter]:
+FAILED_RUN_PAGES = 5  # Amendment 068: at most 500 failed runs in one lookback; more, and the mission waits
+
+
+def failed_runs(gh: GitHub) -> Callable[[str], list]:
+    """The plan's reader for ``failure_gate`` (Amendment 068): this workflow's failed runs created since ``since``
+    (an ISO time; all of them when empty), each with the jobs of its latest attempt. A run's jobs are read once per
+    plan. A listing longer than ``FAILED_RUN_PAGES`` pages, or jobs that do not fit one page, raise: the mission
+    is then left for the next run, never started on a partial read."""
+    from urllib.parse import quote
+    jobs_of: dict = {}
+
+    def runs_since(since: str) -> list:
+        query = "status=failure&per_page=100" + (f"&created={quote('>=' + since)}" if since else "")
+        out = []
+        for page in range(1, FAILED_RUN_PAGES + 1):
+            path = f"/actions/workflows/{WORKFLOW}/runs?{query}&page={page}"
+            runs = (gh.get(path) or {}).get("workflow_runs") or []
+            for run in runs:
+                if run["id"] not in jobs_of:
+                    listed = gh.get(f"/actions/runs/{run['id']}/jobs?filter=latest&per_page=100") or {}
+                    jobs = list(listed.get("jobs") or [])
+                    if int(listed.get("total_count") or 0) > len(jobs):
+                        raise GitHubError(0, "more jobs than one page holds", f"/actions/runs/{run['id']}/jobs")
+                    jobs_of[run["id"]] = jobs
+                out.append((run, jobs_of[run["id"]]))
+            if len(runs) < 100:
+                return out
+        raise GitHubError(0, f"more than {FAILED_RUN_PAGES * 100} failed runs since {since or 'ever'}", path)
+    return runs_since
+
+
+def live_survey(gh: GitHub, log: Callable[[str], None], only: Optional[str] = None,
+                hold_unreported: bool = False) -> Tuple[Survey, MissionRouter]:
     """The router's own read-only derivation of every unfinished mission (and the router that made it). With
     ``only``, of that one mission and no stack: what a lane's own check needs, at a fraction of the reads
-    (Amendment 050)."""
+    (Amendment 050). With ``hold_unreported``, the plan's alone, a lane whose report job failed is held (Amendment
+    068): the plan job reads Actions; the report's survey must not hold, or it would take its own lane for one
+    already reported and post nothing."""
     config = load_config()
     router = MissionRouter(gh, config, classify_or_raise(load_tables(), normalize_path), dry_run=True, log=log)
     contexts = router.survey(only)
     hitl = {login.casefold() for login in config["hitl_logins"]}
-    blocked = failure_gate(router, config["bot_login"], hitl, log)
+    blocked = failure_gate(router, config["bot_login"], hitl, log, failed_runs(gh) if hold_unreported else None)
     try:
         stacks = router.stacks() if only is None else {}
     except GitHubError as exc:  # no landing this time; missions still run
@@ -177,7 +211,7 @@ def cmd_plan(args) -> int:
         _output("scan_count", "0")
         _output("scan_matrix", json.dumps(secscan.scan_matrix([])))
         return 0
-    survey, router = live_survey(gh, _log)
+    survey, router = live_survey(gh, _log, hold_unreported=True)
     jobs, notes = plan(survey, busy)
     for note in notes:
         _log(note)
@@ -1204,7 +1238,8 @@ def main(argv=None) -> int:
     for name in ("prepare", "run", "registry-check", "collect", "publish"):  # §3j item 10: every refusing step
         sub.choices[name].add_argument("--refusal", default="", help="where to record why this step refused")
     sub.choices["report"].add_argument("--refusal", action="append", help="a refusal record from collect or publish")
-    sub.choices["report"].add_argument("--capacity", help="accepted for workflow compatibility; ignored")
+    # Amendment 068: no workflow passes it since; still accepted, so a workflow copied before then keeps reporting
+    sub.choices["report"].add_argument("--capacity", help="ignored (Amendments 009 and 068)")
     sub.choices["report"].add_argument("--drafts", default="", help="the run's drafted list (Amendment 031)")
     scan_prep = sub.add_parser("scan-prepare", help="the security scan's checkout (Amendment 036)")
     scan_prep.add_argument("--repo", required=True)

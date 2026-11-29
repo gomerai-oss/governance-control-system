@@ -620,6 +620,37 @@ class DispatchArTests(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertNotIn("build_scope", text)
 
+    def test_v295_ar_is_told_the_limits_its_round_is_held_to(self):
+        """Amendment 067 (Dispatch F27): the limits are in AR's task, and they are the ones collect enforces."""
+        from mission_router.model import JSON_MAX_CHARS
+        text = self.D.task_text(self.D.plan(self.survey(self.due(due_round=1)))[0][0], "main")
+        self.assertIn(f"the whole file at most {JSON_MAX_CHARS} characters, which a long round meets "
+                      f"first; `summary` at most {challenge.SUMMARY_MAX_CHARS} characters; at most {challenge.MAX_POINTS} "
+                      f"points; each point's `id` at most {challenge.POINT_ID_MAX_CHARS} characters, `on` at most "
+                      f"{challenge.POINT_ON_MAX_CHARS}, and `claim` and `why` at most "
+                      f"{challenge.POINT_TEXT_MAX_CHARS} each", text)
+
+        def round_json(points: int = 1, id_chars: int = 0, on: int = 1, text_chars: int = 1, summary: int = 1) -> str:
+            ids = ["P" + "x" * (id_chars - 1)] if id_chars else [f"P{i}" for i in range(points)]
+            return json.dumps({"schema": challenge.CHALLENGE_SCHEMA, "mission_id": MID, "round": 1,
+                               "challenged_sha": self.HEAD, "verdict": "CHALLENGE", "summary": "s" * summary,
+                               "points": [{"id": i, "on": "o" * on, "claim": "c" * text_chars,
+                                           "why": "w" * text_chars} for i in ids]})
+        at_limit = challenge.parse_challenge(round_json(points=challenge.MAX_POINTS), MID, 1)
+        self.assertEqual(len(at_limit.points), challenge.MAX_POINTS)
+        challenge.parse_challenge(round_json(id_chars=challenge.POINT_ID_MAX_CHARS, on=challenge.POINT_ON_MAX_CHARS,
+                                             text_chars=challenge.POINT_TEXT_MAX_CHARS,
+                                             summary=challenge.SUMMARY_MAX_CHARS), MID, 1)
+        self.assertGreater(len(round_json(points=9, text_chars=challenge.POINT_TEXT_MAX_CHARS)), JSON_MAX_CHARS)
+        for name, over in {"points": {"points": challenge.MAX_POINTS + 1},
+                           "id": {"id_chars": challenge.POINT_ID_MAX_CHARS + 1},
+                           "on": {"on": challenge.POINT_ON_MAX_CHARS + 1},
+                           "claim and why": {"text_chars": challenge.POINT_TEXT_MAX_CHARS + 1},
+                           "summary": {"summary": challenge.SUMMARY_MAX_CHARS + 1},
+                           "the file": {"points": 9, "text_chars": challenge.POINT_TEXT_MAX_CHARS}}.items():
+            with self.subTest(over=name), self.assertRaises(MissionInputError):
+                challenge.parse_challenge(round_json(**over), MID, 1)
+
     def test_every_round_raises_every_issue_at_once(self):
         # Amendment 023: AR raises every issue it finds in the round, and holds none back.
         for n in (1, 2):

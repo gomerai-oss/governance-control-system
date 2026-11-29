@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -89,9 +91,34 @@ class CheckTests(unittest.TestCase):
         s = Setup(self)
         next(s.store.rglob("seal.json")).unlink()
         git("commit", "-q", "-am", "unseal", cwd=s.store)
-        result = checker.check(s.store, s.keys, s.repo)
+        result = checker.check(s.store, s.keys, s.repo, now=time.time() + 27 * 3600)
         self.assertFalse(result["ok"])
-        self.assertTrue(any("not sealed" in f for f in result["failures"]))
+        self.assertTrue(any("not sealed 26 hours after its records were stored" in f for f in result["failures"]))
+
+    def test_v297_a_run_stored_without_its_seal_yet_is_awaiting_it_for_26_hours(self):
+        """Amendment 068: a sweep stores the records before the seal; the checker reading in between is not a failure
+        until a day of sweeps has gone by without sealing it."""
+        s = Setup(self)
+        seal_file = next(s.store.rglob("seal.json"))
+        run = seal_file.parent.name
+        seal_file.unlink()
+        git("add", "-A", cwd=s.store)
+        git("commit", "-q", "--amend", "-m", "records stored, the seal not yet", cwd=s.store)
+        stored = int(git("log", "-1", "--format=%ct", cwd=s.store).strip())
+        self.assertEqual(checker.records_stored_at(s.store), {run: stored})
+        within = checker.check(s.store, s.keys, s.repo, now=stored + 25 * 3600)
+        self.assertEqual((within["ok"], within["unsealed"], within["awaiting"], within["failures"]),
+                         (True, [run], [run], []))
+        text = checker.summary(within, "o/store")
+        self.assertIn("but 1 awaiting its seal (below)", text)
+        self.assertIn(f"- `{run}`", text)
+        past = checker.check(s.store, s.keys, s.repo, now=stored + 27 * 3600)
+        self.assertEqual((past["ok"], past["awaiting"]), (False, []))
+        self.assertIn(f"run {run}: not sealed 26 hours after its records were stored", past["failures"])
+        shutil.rmtree(s.store / ".git")  # no history to tell when: nothing is excused
+        blind = checker.check(s.store, s.keys, s.repo, now=stored)
+        self.assertFalse(blind["ok"])
+        self.assertIn(f"run {run}: not sealed, and when its records were stored cannot be read", blind["failures"])
 
     def test_a_commit_missing_from_the_repository_is_refused(self):
         s = Setup(self)
