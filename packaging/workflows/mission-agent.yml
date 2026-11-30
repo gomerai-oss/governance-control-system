@@ -558,7 +558,7 @@ jobs:
         run: >-
           python3 -m mission_dispatch prepare --repo "$GITHUB_REPOSITORY"
           --root "$JOB_ROOT" --checks-report "$RUNNER_TEMP/checks" --run-as "$RUN_AS" --provenance "$RUNNER_TEMP/provenance"
-          --refusal "$RUNNER_TEMP/refusal/refusal.txt"
+          --refusal "$RUNNER_TEMP/refusal/refusal.txt" --lessons-out "$RUNNER_TEMP/lessons/lessons.json"
 
       - name: Run the agent (no GitHub token)
         if: steps.due.outputs.due == 'true'
@@ -614,6 +614,15 @@ jobs:
         with:
           name: refusal-collect-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
           path: ${{ runner.temp }}/refusal/refusal.txt
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Hand the lessons record to the report job (an A2 run's lessons, checked; Amendment 069)
+        if: always() && steps.due.outputs.due == 'true' && matrix.job.role == 'A2'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lessons-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/lessons/lessons.json
           if-no-files-found: ignore
           retention-days: 1
 
@@ -818,11 +827,18 @@ jobs:
           name: drafts-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
           path: ${{ runner.temp }}/drafts
 
-      - name: Post the drafted calls, and record a job that did not end in an open PR
+      - name: Fetch the lessons record
+        continue-on-error: true  # an A2 run's only, and only when the repository has a lessons issue (Amendment 069)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lessons-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/lessons
+
+      - name: Post the drafted calls and refused lessons, and record a job that did not end in an open PR
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-
-          python3 -m mission_dispatch report --repo "$GITHUB_REPOSITORY"
+          python3 -m mission_dispatch report --repo "$GITHUB_REPOSITORY" --lessons "$RUNNER_TEMP/lessons/lessons.json"
           --refusal "$RUNNER_TEMP/refusal-collect/refusal.txt" --refusal "$RUNNER_TEMP/refusal-publish/refusal.txt"
           --drafts "$RUNNER_TEMP/drafts/app-drafts.json" --not-started "$RUNNER_TEMP/not-started/not-started.txt"
           --refusal "$RUNNER_TEMP/cannot-publish/refusal.txt"

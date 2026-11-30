@@ -45,10 +45,12 @@ from mission_router import substrate
 from mission_router.router import MissionRouter, load_config
 from router_spec002.policy import load_tables, normalize_path
 
-from . import binding, blast, login, perform, permissions, provenance, quarantine, registry, secscan, supply_chain
+from . import (binding, blast, lessons as lessons_mod, login, perform, permissions, provenance, quarantine, registry,
+               secscan, supply_chain)
 from .workspace import git_env
 from evidence import producer as evidence_producer
 from evidence import transcript as transcript_mod
+from evidence import memory as memory_mod
 from mcp_gateway import app_gateway as mcp_app_gateway
 from .runtimes import BINARIES
 from .dispatch import (
@@ -537,9 +539,65 @@ def cmd_prepare(args) -> int:
             binding_mode=binding_mode, permissions_mode=_permissions_mode(config),
             supply_mode=_supply_mode(config), verify=verify, log=_log,
             provenance_dir=Path(args.provenance) if args.provenance else None, app_mode=_app_mode(config),
-            landing_checks=_landing_checks(config))
+            landing_checks=_landing_checks(config), lessons=_lessons_source(config, args.repo, token, job),
+            lessons_out=Path(args.lessons_out) if getattr(args, "lessons_out", "") else None)
     _log(f"{job.key}: checkout ready at {job.base_sha}")
     return 0
+
+
+def _lessons_config(config: dict) -> Optional[Tuple[int, str]]:
+    try:
+        return lessons_mod.config(config)
+    except lessons_mod.LessonsError as exc:
+        raise DispatchError(str(exc)) from None
+
+
+def _guarded(config: dict, token: str, repo: str):
+    """A GitHub client whose every record's HITL and bot accounts are checked by account ID, as the router's are."""
+    from mission_router.accounts import AccountGuard, GuardedGitHub, config_accounts, identity_mode
+    guard = AccountGuard(identity_mode(config), _log)
+    guard.expect(config_accounts(config))
+    return GuardedGitHub(GitHub(token, repo), guard)
+
+
+def _lessons_source(config: dict, repo: str, token: str, job: Job):
+    """What prepare needs to read an A2 run's lessons (Amendment 069), or None: not A2, or no lessons issue."""
+    found = _lessons_config(config)
+    if found is None or job.role != "A2":
+        return None
+    issue, baseline = found
+    gh = _guarded(config, token, repo)
+    hitl = {login.casefold() for login in config["hitl_logins"]}
+    return issue, baseline, lambda: gh.paginate(f"/issues/{issue}/comments", limit=lessons_mod.MAX_COMMENTS), hitl
+
+
+def report_lessons(repo: str, path: str) -> None:
+    """Amendment 069: name on the lessons issue each refusal the prepare step recorded and the issue does not name
+    yet. A failure here is a warning, never the report's: a failed report job holds its lane (Amendment 068)."""
+    if not path:
+        return
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        return
+    try:
+        config = load_config()
+        found = _lessons_config(config)
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        if found is None or not isinstance(rec, dict) or not rec.get("refused"):
+            return
+        issue = found[0]
+        gh = _guarded(config, _env("GITHUB_TOKEN"), repo)
+        comments = list(gh.paginate(f"/issues/{issue}/comments", limit=lessons_mod.MAX_COMMENTS))
+        text = lessons_mod.refusal_comment(rec, lessons_mod.posted_keys(comments, config["bot_login"]),
+                                           quarantine.inline)
+        if text is None:
+            return
+        gh.comment(issue, text)
+        _NOTE.update(lessons_comment=evidence_producer.text_digest(text))
+        _log(f"lessons: refusals named on #{issue}")
+    except Exception as exc:  # noqa: BLE001 — never the report's failure (above)
+        _log(f"::warning::lessons: the refusals could not be named on the lessons issue: {type(exc).__name__}: "
+             f"{quarantine.inline(str(exc), 300)}")
 
 
 def _home(args) -> Path:
@@ -749,6 +807,7 @@ def cmd_report(args) -> int:
         _log(f"{job.key}: not started ({not_started}); nothing recorded, the next run plans it again")
         return 0
     gh = GitHub(_env("GITHUB_TOKEN"), args.repo)
+    report_lessons(args.repo, getattr(args, "lessons", "") or "")
     survey, router = live_survey(gh, _log, only=job.mission_id)
     post_drafts(gh, router, job, getattr(args, "drafts", "") or "")
     reason = outcome(job, survey, gh.pulls_from)
@@ -1146,6 +1205,19 @@ def record_step(recorder, args, result: str, reason: str) -> None:
                                                  [binding.BINDING_FILE, provenance.RECORD_FILE])
         if job.notes:  # HITL's notes the agent was given (Amendment 025), by digest
             outputs["hitl_notes"] = evidence_producer.text_digest(job.notes)
+        lessons_out = Path(getattr(args, "lessons_out", "") or "")
+        if lessons_out.name and lessons_out.is_file() and not lessons_out.is_symlink():
+            # what HITL's lessons were and which were refused (Amendment 069), by digest
+            outputs["lessons"] = evidence_producer.file_digest(lessons_out)
+        if (root / memory_mod.NAME).is_file() and recorder.chain is not None:
+            # What the agent was given from memory, as exact text (Amendment 070): beside the chain's records, so
+            # the seal job stores it with them. One that could not be kept is still named: every verifier then
+            # refuses the chain, so the run is never sealed.
+            outputs[memory_mod.KEY] = memory_mod.digest((root / memory_mod.NAME).read_bytes())
+            try:
+                memory_mod.keep(root / memory_mod.NAME, recorder.chain.path.parent)
+            except OSError as exc:
+                _log(f"::warning::evidence: the memory file could not be kept with the chain: {exc}")
     elif step == "run":
         outputs = evidence_producer.file_digests(root, ["agent.log", blast.EGRESS_LOG, TRANSCRIPT_FILE])
         if TRANSCRIPT_FILE in outputs and recorder.chain is not None:
@@ -1166,7 +1238,7 @@ def record_step(recorder, args, result: str, reason: str) -> None:
     elif step == "publish":
         outputs = {"commit": evidence_producer.text_digest(str(_NOTE["commit"]))} if _NOTE.get("commit") else {}
     elif step == "report":
-        outputs = {k: _NOTE[k] for k in ("comment", "drafts_comment", "drafts") if _NOTE.get(k)}
+        outputs = {k: _NOTE[k] for k in ("comment", "drafts_comment", "drafts", "lessons_comment") if _NOTE.get(k)}
     actor = job.login if step == "publish" and job.login else DISPATCH_ACTOR
     pr = _NOTE.get("pr") if step == "publish" else None
     recorder.record(actor=actor, account_id=None, action=STEP_ACTIONS[step], result=result,
@@ -1217,6 +1289,8 @@ def main(argv=None) -> int:
     tree.add_argument("--info", required=True)
     sub.choices["prepare"].add_argument("--checks-report")
     sub.choices["prepare"].add_argument("--provenance", default="", help="policy CI's graph, handed over by plan")
+    sub.choices["prepare"].add_argument("--lessons-out", default="",
+                                        help="where an A2 run's lessons record goes (Amendment 069)")
     fetch = sub.add_parser("provenance-fetch")
     fetch.add_argument("--repo", required=True)
     fetch.add_argument("--out", required=True)
@@ -1241,6 +1315,7 @@ def main(argv=None) -> int:
     # Amendment 068: no workflow passes it since; still accepted, so a workflow copied before then keeps reporting
     sub.choices["report"].add_argument("--capacity", help="ignored (Amendments 009 and 068)")
     sub.choices["report"].add_argument("--drafts", default="", help="the run's drafted list (Amendment 031)")
+    sub.choices["report"].add_argument("--lessons", default="", help="the prepare step's lessons record (Amendment 069)")
     scan_prep = sub.add_parser("scan-prepare", help="the security scan's checkout (Amendment 036)")
     scan_prep.add_argument("--repo", required=True)
     scan_prep.add_argument("--root", required=True)

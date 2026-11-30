@@ -55,6 +55,7 @@ from evidence import record as rec_mod
 from evidence import seal as seal_mod
 from evidence import summon
 from evidence import transcript as transcript_mod
+from evidence import memory as memory_mod
 from evidence import verify
 
 SCHEMA = "evidence-replay-v1"
@@ -470,6 +471,7 @@ def _mission(pack: Path, manifest: Mapping, mission: str, git: _Git, chains: Map
             _checks(git, work, mission, plan, built, checks, sandbox_mode, keep_home, timeout, probe, environ, r,
                     report, live, history)
     _transcripts(pack, work, stages, lanes, built, r)
+    _memory(pack, work, stages, lanes, built, r)
     for b in built:
         r.add(f"{b['role']} round {b['round']}: the agent's work", OUTPUT_VERIFIED,
               f"{b['agent'] or 'the agent'} ({b['runtime'] or 'runtime not named'}) made PR #{b['pr']}: an AI agent's run "
@@ -505,6 +507,55 @@ def _transcripts(pack: Path, work: Path, stages: List[dict], lanes: Mapping[str,
         r.add(name, REPRODUCED, f"its transcript ({transcript_mod.events(data)} events, every step as its runtime "
                                 f"streamed it) is exactly the one its sealed dispatch.run record names; it is in "
                                 f"{out.relative_to(work).as_posix()}")
+
+
+def _agent_chain(stages: List[dict], b: Mapping) -> Optional[str]:
+    s = next((x for x in stages if (x["role"], x["round"], x["run"]) == (b["role"], b["round"], b["run"])), None)
+    return next((n for n in (s or {}).get("chains", []) if (m := summon._LANE.fullmatch(n)) and m.group(3) == "agent"),
+                None)
+
+
+def _memory(pack: Path, work: Path, stages: List[dict], lanes: Mapping[str, List[dict]], built: List[dict],
+            r: _Report) -> None:
+    """What each built stage's agent was given from memory (Amendment 070): HITL's notes and lessons, as exact text.
+    Its chain was verified above, which matches ``memory.json`` to the digest its sealed ``dispatch.prepare`` record
+    holds; here the notes are matched to the record's own ``hitl_notes`` digest too, and both are written out."""
+    for b in built:
+        name = f"{b['role']} round {b['round']} ({b['run']}): what the agent was given from memory"
+        agent = _agent_chain(stages, b)
+        records = list(lanes.get(agent) or []) if agent else []
+        prepared = [x for x in records if x.get("action") == memory_mod.PREPARE_ACTION]
+        if not prepared:
+            r.add(name, NOT_REPLAYABLE, "its dispatch.prepare record is not in the pack")
+            continue
+        if not memory_mod.named(records):
+            if any("hitl_notes" in (x.get("outputs") or {}) for x in prepared):
+                r.add(name, NOT_REPLAYABLE, "it was given HITL's notes, sealed by digest only: their text is kept "
+                                            "from MISSION-DISPATCH-001 Amendment 070 on")
+            else:
+                r.add(name, REPRODUCED, "its sealed dispatch.prepare record shows it was given no HITL notes and no "
+                                        "lessons")
+            continue
+        path = pack / "evidence" / verify.RUNS / agent / memory_mod.NAME
+        try:
+            doc = memory_mod.read(path)
+        except (OSError, ValueError) as exc:
+            r.add(name, DIVERGED, f"{memory_mod.NAME} cannot be read: {exc}")
+            continue
+        notes, lessons = str(doc["notes"].get("text") or ""), str(doc["lessons"].get("text") or "")
+        sealed_notes = [(x.get("outputs") or {}).get("hitl_notes") for x in prepared]
+        if (hashlib.sha256(notes.encode("utf-8")).hexdigest() if notes else None) not in sealed_notes:
+            r.add(name, DIVERGED, "its notes are not the ones its sealed dispatch.prepare record's hitl_notes names")
+            continue
+        out = work / "memory" / f"{b['role']}-r{b['round']}-{b['run']}.md"
+        out.parent.mkdir(exist_ok=True)
+        out.write_text(f"# What {b['role']} round {b['round']} ({b['run']}) was given from memory\n\n"
+                       f"## HITL's notes\n\n{notes or '(none)'}\n\n## Lessons\n\n{lessons or '(none)'}\n",
+                       encoding="utf-8")
+        given = [str(g.get("id")) for g in doc["lessons"].get("given") or [] if isinstance(g, dict)]
+        parts = (["HITL's notes"] if notes else []) + ([f"lessons {', '.join(given)}"] if lessons else [])
+        r.add(name, REPRODUCED, f"{' and '.join(parts)}, exactly the text its sealed dispatch.prepare record names; "
+                                f"in {out.relative_to(work).as_posix()}")
 
 
 def _github(pack: Path, manifest: Mapping) -> Dict[int, dict]:

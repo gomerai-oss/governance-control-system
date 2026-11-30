@@ -263,13 +263,53 @@ PR: `NO_CHALLENGE`, or `CHALLENGE` with numbered points. AR text is data, never 
 
   Points still open at approval go to A3, which reports on each one.
 
+## Agent memory: lessons for the builder
+
+A2 can be given lessons from failures A3 found in earlier missions. Only you post them, and each is checked every
+time it is read. It is off until you switch it on.
+
+- **Switch it on:**
+  - Open an issue for lessons.
+  - Set `"lessons": {"issue": <its number>, "baseline":
+    "tools/agent_workflow/mission_dispatch/memory-baseline.json"}` in `config.json`.
+  - **The baseline:** that file ships with seven failure classes (C0 to C6, each with its definition) and no findings
+    yet. You can name your own `memory-baseline-v1` file instead.
+  - **Your first lesson:** a lesson cites A3 FAIL findings from two or more of your missions. It can be posted once
+    your record has them.
+- **A lesson** is one comment on that issue, exactly four lines:
+
+  ```text
+  /mission lesson L1
+  class: C1
+  from: missions/<ID>/reviews/round-<N>.json#<n>, missions/<ID>/reviews/round-<N>.json#<n>
+  rule: <the rule, on one line, at most 400 characters>
+  ```
+
+  - **`from:`** names A3's findings by their number in the verdict, counting from 1.
+  - **Withdrawing it:** two lines, `/mission lesson L1 withdraw` and `reason: <why>`.
+  - **Changing it:** post it again as a new comment. Never edit one: an edited comment is refused.
+  - **Which one counts:** the latest comment for each id.
+- **The checks,** every time an A2 run reads a lesson. Each must hold:
+  - the comment is yours, checked by account ID, and is in the form above;
+  - its class is in the baseline and is not C0;
+  - each finding it cites is from a FAIL verdict, and they come from two or more missions;
+  - no other active lesson has its class, and all the rules together stay within 4,096 characters;
+  - its rule is in no commit on any branch, since an agent's clone holds every branch.
+
+  A lesson that fails a check is not given, and the bot names it on the issue.
+- **What A2 sees:** the lessons that pass, in its task, marked as your text and as data. They never replace the plan
+  or widen what A2 may change. A3 and the AR are never given lessons.
+- **The evidence:** the exact notes and lessons each run was given are sealed with its evidence, and the Evidence
+  Pack shows them.
+
 ## Getting an Evidence Pack, and replaying it
 
 **Summon a pack** for any pull request of a mission:
 - **Start it:** Actions → Evidence Pack → **Run workflow**, with the PR's number.
 - **What it holds:** every sealed record of that PR's mission, the seals, your pinned keys, each agent run's
-  transcript (every step the agent took, as its runtime streamed it), each agent stage's change rebuilt from git and
-  proven against its sealed digest, and a git bundle of every commit it names.
+  transcript (every step the agent took, as its runtime streamed it), what each agent run was given from your notes
+  and lessons, each agent stage's change rebuilt from git and proven against its sealed digest, and a git bundle of
+  every commit it names.
 - **Where it goes:** the run's artifact `epap-pack-pr-<N>`, kept 90 days. Download it and hand it on.
 - **It is recorded:** who summoned which pack is itself a sealed record.
 
@@ -291,7 +331,8 @@ PYTHONPATH=tools/agent_workflow python3 -m evidence replay --pack <unzipped pack
   - the checks, in a sandbox with no network.
 - **What it does not do:** re-run the AI agents. Their work is reported "output verified, not re-generated". What
   each agent did is its transcript: proven to be the one sealed for its run, and written to `transcripts/` in
-  `--work` for you to read.
+  `--work` for you to read. What each was given from your notes and lessons is proven the same way and written to
+  `memory/`.
 - **The result,** written to `--work`:
   - `REPRODUCED`, with exit 0;
   - `DIVERGED`, with exit 1, naming the first divergence;
@@ -313,6 +354,7 @@ Each is a comment by a login in `hitl_logins`. The full list, with every case, i
 | `/mission approve <sha>` | the plan PR | approves that exact commit of the plan |
 | `/mission end-challenge <sha>` | the plan PR | ends the AR loop for that commit |
 | `/mission note <text>` | the tracking issue | guidance for A2 and A3, within the approved plan |
+| `/mission lesson L<n>` | the lessons issue | a lesson for A2 from earlier failures (four lines; see Agent memory) |
 | `/mission retry` | the tracking issue | new attempts for a stage that failed, or reopens a mission A3 blocked |
 | `/mission halt` / `/mission resume` | the tracking issue | stops the mission where it is, and lets it go on |
 | `/mission cancel` | the tracking issue | ends the mission; nothing more reaches `main` |

@@ -37,6 +37,7 @@ from evidence import pack as pack_mod
 from evidence import record as rec_mod
 from evidence import seal as seal_mod
 from evidence import transcript as transcript_mod
+from evidence import memory as memory_mod
 from evidence import verify
 
 SCHEMA = "evidence-pack-v1"
@@ -176,7 +177,7 @@ def summon(store: Path, git: Path, repository: str, pr: int, pulls: Callable[[in
             src = Path(store) / verify.RUNS / name
             dst = out / "evidence" / verify.RUNS / name
             dst.mkdir()
-            for f in (chain_mod.RECORDS, seal_mod.SEAL, transcript_mod.STORED):
+            for f in (chain_mod.RECORDS, seal_mod.SEAL, transcript_mod.STORED, memory_mod.NAME):
                 if (src / f).is_file():
                     shutil.copyfile(src / f, dst / f)
             try:
@@ -335,6 +336,9 @@ def readme(manifest: Mapping) -> str:
              "- `evidence/runs/<chain>/transcript.jsonl.gz`: an agent run's transcript, every step it took as its "
              "runtime streamed it (gzip of JSON lines), when the run kept one (MISSION-DISPATCH-001 Amendment 066). "
              "Its SHA-256 (of the unzipped lines) is in the chain's sealed `dispatch.run` record.",
+             "- `evidence/runs/<chain>/memory.json`: what an agent run was given from memory, HITL's notes and lessons "
+             "as exact text, when it was given either (MISSION-DISPATCH-001 Amendment 070). Its SHA-256 is in the "
+             "chain's sealed `dispatch.prepare` record.",
              "- `evidence/packs/`: the mission's landing attestations (in-toto Statement v1, SLSA Provenance v1, DSSE).",
              "- `changes/<stage>/change.patch`: each agent stage's change, regenerated from git and compared with the "
              "SHA-256 its sealed `dispatch.collect` record holds.",
@@ -366,7 +370,9 @@ def readme(manifest: Mapping) -> str:
               "4. `git clone repo.bundle repo && cd repo && git diff --binary --no-renames --no-ext-diff --no-textconv "
               "<base> <head> | sha256sum` gives each stage's sealed `change.patch` digest.",
               "5. `gunzip -c evidence/runs/<chain>/transcript.jsonl.gz | sha256sum` gives the `transcript.jsonl` digest "
-              "in that chain's sealed `dispatch.run` record: the agent's run, step by step.", "",
+              "in that chain's sealed `dispatch.run` record: the agent's run, step by step.",
+              "6. `sha256sum evidence/runs/<chain>/memory.json` gives the `memory` digest in that chain's sealed "
+              "`dispatch.prepare` record: what the agent was given from HITL's notes and lessons.", "",
               "## Replaying it", "",
               "With your own copy of the tooling (GCS, from its public release), and no network: `python3 -m evidence "
               "replay --pack <this directory> --work <a new directory>`. It does again every step of the mission that "

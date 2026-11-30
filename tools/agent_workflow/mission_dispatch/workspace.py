@@ -109,6 +109,19 @@ class Checkout:
         """The commit ``rev`` names, or "" when there is none."""
         return self._git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}", env=env, check=False).strip()
 
+    def show(self, rev: str, path: str, env: Mapping[str, str]) -> Optional[str]:
+        """The text of ``path`` at commit ``rev``, read from git, never the work tree; None when there is none."""
+        argv = ["git", "--git-dir", str(self.git_dir), "-c", "core.hooksPath=/dev/null", "show", "--no-textconv",
+                f"{rev}:{path}"]
+        done = subprocess.run(argv, env=dict(env), capture_output=True, timeout=GIT_TIMEOUT, cwd=str(self.root))
+        return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+
+    def added_anywhere(self, text: str, env: Mapping[str, str]) -> str:
+        """A commit on any branch whose change adds or removes ``text`` (``git log --all -S``), or "" when none does.
+        The clone holds every branch with its history (Amendment 069: a lesson's rule must be in none of it)."""
+        return self._git("log", "--all", "--no-textconv", f"-S{text}", "--format=%H", "-n", "1", "--",
+                         env=env).strip()
+
     def changes(self, env: Mapping[str, str]) -> List[Change]:
         out = self._git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignored=no", env=env)
         return [Change(entry[:2], entry[3:]) for entry in out.split("\0") if entry]

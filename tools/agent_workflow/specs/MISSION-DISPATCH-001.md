@@ -1139,6 +1139,105 @@ the capacity queue's last steps go, and what closed the rest of batch A is recor
 
 Vectors 296, 297 and 298.
 
+**Amendment 069 (2026-11-29, HITL direction: "I need a working prototype working in production. No more planning.
+Implement what you have ready now. Begin Part 1."):** HITL's lessons for the builder are read and checked: part 1 of
+AGENT-MEMORY-SPEC-001, the design mission M-AGENT-MEMORY-001 landed (decisions D1 to D8 accepted by HITL on
+2026-11-28). Part 2 gives the lessons that pass to A2; this part gives an agent nothing.
+- **Where lessons live:** comments on one lessons issue per repository, named with the baseline its classes come from
+  in `config.json`: `"lessons": {"issue": <n>, "baseline": "<path>"}`. Governance's is #1439, with the landed
+  `baseline.json` of M-AGENT-MEMORY-001. Without the key no lesson is read. A malformed key stops the router and the
+  dispatcher, as every mode does. The key is not synced: Core and GCS name their own issue and baseline.
+- **The form** (`mission_dispatch/lessons.py`), line by line and nothing else:
+  `/mission lesson L<n>`, `class: C<n>`, `from: <findings>`, `rule: <one line>`; a withdrawal is
+  `/mission lesson L<n> withdraw` and `reason: <why>`.
+- **Only HITL:** only comments by HITL user accounts are read, checked by account ID as every HITL command is (the
+  account guard relabels any other first). For each id the latest such comment decides. A withdrawn id is not given;
+  when the latest is refused, no earlier comment for that id stands in for it.
+- **When and where they are read:** in an A2 run's prepare step, with its read-only token, which can read issues. A3
+  and AR runs never read them. The checks run against the record at the run's base commit and against A2's own clone,
+  which holds every branch with its history.
+- **The checks** (AGENT-MEMORY-SPEC-001 §4.6), each able to refuse:
+  - **form:** exactly the lines above; a rule of at most 400 characters on one line, with no control character;
+    no empty or repeated citation;
+  - **class:** a class of the landed baseline, and not C0;
+  - **source:** each citation is a finding of a FAIL verdict in this repository's record, read at the base commit
+    and parsed as the router parses verdicts. A finding of a PASS or BLOCKED verdict, an AR point, a file not in the
+    record and a finding past the verdict's last are refused;
+  - **recurrence:** the findings come from two or more missions;
+  - **never edited:** a comment whose `updated_at` is not its `created_at` is refused, since GitHub keeps no earlier
+    text;
+  - **no copy in git:** `git log --all -S<rule>` in A2's clone finds no commit on any branch that adds or removes the
+    rule. A search that fails refuses the lesson;
+  - **uniqueness and the cap,** over the lessons that pass the rest, oldest first: a later lesson with an earlier
+    one's class is refused, as is one that would take the rules over 4,096 characters (D6).
+- **Nothing unchecked is given:** a lessons issue or baseline that cannot be read gives no lessons, and the record
+  says why. The A2 run goes on.
+- **The record:** prepare writes `lessons.json` (`mission-lessons-v1`) outside the work tree. It lists the lessons
+  that pass by id, comment id, creation time, class and the SHA-256 of the rule, never its text; the withdrawn ids;
+  and each refusal with its reason. Its SHA-256 is in prepare's sealed record as `lessons`. Part 2 stores it and
+  gives the passing lessons to A2.
+- **Refusals reach HITL:** the agent job hands the record to the report job as an artifact. The report job names
+  each refusal on the lessons issue, one comment per run listing those not named before. Each refusal carries a
+  marker keyed by its comment id and the digest of its reason, so a new reason for the same comment is named again.
+  The reasons pass the quarantine. A failure here is a warning in the job's log, never the report's failure: a
+  failed report job holds its lane (Amendment 068).
+- **No mission may change it:** `mission_dispatch/`, `mission_router/` and `.github/workflows/` are AUTHORITY paths
+  in the SPEC-002 tables.
+
+Vectors 299 to 303.
+
+**Amendment 070 (2026-11-29, HITL direction as for Amendment 069):** part 2 of AGENT-MEMORY-SPEC-001. A2 is given the
+lessons that pass, and every run's memory, HITL's notes and lessons, is kept as exact text with its sealed evidence.
+- **A2's task:** the lessons that pass every check of Amendment 069 are given in a section "Lessons from earlier
+  missions", through `quarantine.quarantine` (labelled as HITL's, from the lessons issue, data and never
+  instructions; at most 8,192 characters with their headings). Each lesson is headed with its id, class, the missions
+  its findings came from and its comment id. The section says a lesson is guidance within the approved plan: it
+  never replaces the plan or widens build_scope, the rules or the tools, and where a lesson and the plan differ the
+  plan wins. A lesson with a steering line is named in the machine note, as any quarantined text is. A3 and AR are
+  never given lessons. A lesson's text reaches the agent only in its task: never in a file of the repository, and
+  never in the runtime's environment.
+- **What the run was given, kept:** prepare writes `memory.json` (`mission-memory-v1`) to the job's root, out of the
+  agent's reach, whenever the run is given HITL's notes (A2 or A3) or lessons (A2). It holds the notes' text, each
+  headed with its author, time and comment id, exactly as the task quarantined it; and the lessons' text with the
+  issue and, per lesson, its id, comment id, creation time, class and rule digest.
+- **Sealed:** its SHA-256 is in prepare's sealed record as `memory`, beside the notes' own `hitl_notes` digest
+  (Amendment 025). The file is kept beside the chain's records, as the transcript is (Amendment 066). The seal job
+  stores it with the records, and copies it to WORM, before the seal. Every verifier refuses a chain whose
+  `dispatch.prepare` record names a memory file that is missing or does not match, so such a run is never sealed.
+- **The pack and replay:** `evidence summon` carries `memory.json` with its chain, and the pack's README says how to
+  check it. `evidence replay` reports, for each built stage, what its agent was given:
+  - matched to the sealed digest, with the notes matched to `hitl_notes` too, and written to `memory/` for the
+    auditor;
+  - "given no HITL notes and no lessons" when its sealed record names neither;
+  - not replayable for a run before this amendment that was given notes, which were sealed by digest only.
+- **No GitHub read:** AGENT-MEMORY-SPEC-001 §4.5 had summon fetch the comments by id. The pack carries their exact
+  text, sealed, instead: comments can be edited or deleted later, and a pack must recreate what the run was given
+  without GitHub.
+- **No copy reaches a seat:** the text is kept in the evidence store and its WORM copy, which no seat clones. The
+  check of Amendment 069 searches the repository the seats clone.
+- **No mission may change it:** `mission_dispatch/` and `evidence/` are AUTHORITY paths in the SPEC-002 tables.
+
+Vectors 304 to 308.
+
+**Amendment 071 (2026-11-30, HITL direction: "It will not be deemed completed until it is in Core & GCS as well. If
+that means they need additional files then so be it."):** Core and GCS can switch lessons on.
+- **The starter baseline:** `mission_dispatch/memory-baseline.json` (`memory-baseline-v1`) holds the seven classes
+  M-AGENT-MEMORY-001 landed, C0 to C6 with their definitions, and no findings (`rounds` 0, `items` empty). It is
+  synced to Core and GCS. A test holds it to the landed classes in governance and holds that the checks accept it.
+- **Why there and not elsewhere:**
+  - It sits under `mission_dispatch/`, an AUTHORITY path, so no mission can change the classes a lesson is checked
+    against.
+  - Governance keeps its own landed baseline, whose classified items part 3 measures against.
+- **Switching on:** a repository opens a lessons issue and sets `"lessons": {"issue": <n>, "baseline":
+  "tools/agent_workflow/mission_dispatch/memory-baseline.json"}` in its own `config.json`, which is not synced.
+  - **Core:** Core does this in its companion of this amendment.
+  - **GCS:** the README says how.
+- **Each repository's own record:** a lesson cites A3 FAIL findings in the repository it is posted in (Amendment
+  069). Core's record holds three A3 verdicts today, all PASS, so Core can post its first lesson only once two Core
+  missions have FAIL findings of the same class.
+
+Vector 309.
+
 Vector 194.
 
 ## 1. Purpose
@@ -3722,3 +3821,14 @@ merges). After 3 failures in a row the stage is recorded as `BLOCKED` for HITL r
 | 296 | A failed run whose report job for the lane failed or timed out, with no failure record naming it; the same after HITL's retry; a record naming it, another run or a longer id; another lane's report; a listing or jobs past one read; the report's, due, publish and land surveys | Held, the plan logs why; not held; not held, held, held; not held; the mission left for the next run; none holds (Amendment 068) |
 | 297 | The store holds a run's records and no seal: stored 25 hours ago, 27 hours ago, at a time the history cannot tell | Awaiting its seal and named in the summary, the check passing; failed, "not sealed 26 hours after its records were stored"; failed (Amendment 068) |
 | 298 | The workflow's agent and report jobs; `report --capacity` from an older workflow | No capacity step and no `--capacity`; accepted and ignored (Amendment 068) |
+| 299 | A valid lesson; a lesson or withdrawal from another user, a bot, HITL's login as a bot and a relabelled account; a withdrawal; a refused latest after a valid lesson; a later valid comment; other comments | Given; ignored, the lesson kept; not given; not given, no stand-in; the later given; none read (Amendment 069) |
+| 300 | A lesson failing each check: form, class (unknown, C0), source (PASS, BLOCKED, AR point, not in the record, past the last finding, not a finding), one mission, a shared class, 401 characters, over the cap, edited, in git, a failed search; an unreadable baseline or issue | Each refused with its reason, never given; the earlier lesson keeps its class and room; no lessons and the reason recorded (Amendment 069) |
+| 301 | An A2 run's prepare with a lesson and a lesson whose rule is on another branch; an A3 run; the sealed prepare record | The first passes and the second is refused as in git; the record outside the work tree, with no rule text in it or in the tree; A3 reads none; the record's digest sealed as `lessons` (Amendment 069) |
+| 302 | The report job with a refusal, run twice; a new reason for the same comment; a malformed record, unreadable JSON and a GitHub failure; a reason holding markdown | Named once; named again; a warning each, the report going on; the reason quarantined (Amendment 069) |
+| 303 | No `lessons` key; each malformed value; this repository's config | Off; refused by the dispatcher and the router; its issue named and its baseline present and readable (Amendment 069) |
+| 304 | An A2 run with a lesson that passes and one refused; none passing; an A3 run; a lesson with a steering line | The passing lesson in A2's task, quarantined, the refused one nowhere; no section; A3 given none; named in the machine note (Amendment 070) |
+| 305 | A run given notes and a lesson; a run given neither; the prepare step's sealed record | `memory.json` in the job's root with exactly the text the task gave, not in the work tree; no file; its digest sealed as `memory` and the file kept beside the chain (Amendment 070) |
+| 306 | A chain whose memory file is changed or missing; the seal job with a memory file | Refused by every verifier; stored after the records and before the seal, the store verifying (Amendment 070) |
+| 307 | A pack whose A2 run was given notes and a lesson and whose A3 run was given notes; a changed memory file; runs given nothing, and notes sealed by digest only | Both carried, replay reproduces each and writes it to `memory/`; the first divergence, at the chains; "given no HITL notes and no lessons", and not replayable (Amendment 070) |
+| 308 | An A2 run given a lesson, with the workflow's `JOB` in the dispatcher's environment | The runtime's environment holds no lesson text (Amendment 070) |
+| 309 | The shipped `memory-baseline.json`; in governance, the landed baseline; a valid lesson checked against it | A `memory-baseline-v1` with no findings; the same classes; given (Amendment 071) |

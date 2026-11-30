@@ -1,0 +1,42 @@
+{
+  "schema": "memory-baseline-v1",
+  "rounds": 0,
+  "classes": [
+    {
+      "id": "C0",
+      "name": "Other",
+      "definition": "fits no other class"
+    },
+    {
+      "id": "C1",
+      "name": "Unsupported claim",
+      "definition": "a claim the cited evidence does not support, or a claim citing none where evidence is required"
+    },
+    {
+      "id": "C2",
+      "name": "Breaks what exists",
+      "definition": "a change that breaks an existing test, check or behaviour"
+    },
+    {
+      "id": "C3",
+      "name": "Guard too permissive",
+      "definition": "a guard that accepts an input it should refuse"
+    },
+    {
+      "id": "C4",
+      "name": "Missing output",
+      "definition": "something the plan requires, or its objective needs, that has no output"
+    },
+    {
+      "id": "C5",
+      "name": "Closed surface not amended",
+      "definition": "a proposed change or option that relies on a closed schema, list, policy or code path without naming the amendment that surface needs, so built as written it fails to load or never takes effect"
+    },
+    {
+      "id": "C6",
+      "name": "Self-contradiction",
+      "definition": "two parts of the same plan or its evidence give contrary statements or orders, so following one breaks the other"
+    }
+  ],
+  "items": []
+}
