@@ -26,7 +26,7 @@ import os
 
 import evidence
 from evidence import producer as evidence_producer
-from mission_dispatch import login, permissions, quarantine, secscan, supply_chain
+from mission_dispatch import lessons as lessons_mod, login, permissions, quarantine, secscan, supply_chain
 from mission_dispatch.quarantine import inline as quarantined  # §5, Amendment 012: agent text the router posts
 from .github import GitHub, GitHubError
 from .model import is_literal_glob
@@ -214,6 +214,10 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
     config_accounts(config)
     landing_mod.path_check(config)  # MISSION-ROUTER-001 Amendment 023: an unusable value stops the router
     landing_mod.checks(config)  # MISSION-DISPATCH-001 Amendment 048: likewise
+    try:
+        lessons_mod.config(config)  # MISSION-DISPATCH-001 Amendment 069: likewise
+    except lessons_mod.LessonsError as exc:
+        raise ValueError(str(exc)) from None
     store = config.get("evidence_store")
     if store is not None and not (isinstance(store, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", store)):
         raise ValueError("config.json: evidence_store must be owner/name")

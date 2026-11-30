@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from evidence import producer, replay, sealer, store, summon, transcript
+from evidence import memory as memory_mod
 from evidence.producer import text_digest
 
 from tests.test_evidence_pack import ListingStore, key
@@ -61,8 +62,9 @@ class Mission:
     """M-DEMO-001 from start to landing. ``wants`` is what check.py accepts in app/x.txt; ``approver`` approves the
     plan; ``outside`` is a file A2 also changes."""
 
-    def __init__(self, test, wants="two\n", approver=(HITL, HITL_ID), outside=None, transcripts=False):
+    def __init__(self, test, wants="two\n", approver=(HITL, HITL_ID), outside=None, transcripts=False, memory=None):
         self.transcripts = transcripts  # each agent run keeps its transcript (Amendment 066)
+        self.memory = memory  # role -> (notes, lessons): what each agent run was given from memory (Amendment 070)
         tmp = tempfile.TemporaryDirectory()
         test.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -201,6 +203,20 @@ class Mission:
                      reason="image ubuntu24 20261120.1; Linux X64; python 3.12.3; git 2.51.0",
                      outputs={"environment": text_digest("x")}, **common)
         a = producer.Recorder(chains / f"gh-{run}-1-agent-{lane}", f"gh-{run}-1-agent-{lane}")
+        if self.memory is not None:  # as the prepare step records it (Amendments 025 and 070)
+            notes, lessons, *sealed = self.memory.get(role, ("", ""))
+            sealed = sealed[0] if sealed else notes  # what prepare's own hitl_notes digest is of
+            outputs = {"hitl_notes": text_digest(sealed)} if sealed else {}
+            # lessons None: a run from before Amendment 070, whose notes were sealed by digest only
+            doc = None if lessons is None else memory_mod.document(role, notes, lessons, 1439 if lessons else None,
+                                                                   [{"id": "L1", "comment_id": 5}] if lessons else [])
+            if doc is not None:
+                source = self.root / f"memory-{role}.json"
+                source.write_bytes(memory_mod.dump(doc))
+                memory_mod.keep(source, a.chain.path.parent)
+                outputs[memory_mod.KEY] = memory_mod.digest(source.read_bytes())
+            a.record(actor="mission-dispatch", account_id=None, action="dispatch.prepare", result="done", commit=base,
+                     outputs=outputs, **common)
         if self.transcripts:  # as the run step records it (Amendment 066)
             steps = TRANSCRIPT(role).encode()
             source = self.root / f"transcript-{role}.jsonl"

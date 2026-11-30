@@ -93,8 +93,8 @@ def verify_run(directory: Path, run: str, keys: Mapping[str, str]) -> tuple:
             raise Refused(f"run {run}: the chain is broken at record {where}: {before} was changed or removed")
         expected = rec_mod.digest(rec)
     replay_router(records)
-    from evidence import transcript  # the agent's run, step by step (Amendment 066)
-    missing = transcript.problems(Path(directory), records)
+    from evidence import memory, transcript  # the agent's run, step by step (Amendment 066); its memory (070)
+    missing = transcript.problems(Path(directory), records) + memory.problems(Path(directory), records)
     if missing:
         raise Refused(f"run {run}: {'; '.join(missing)}")
     seal_path = Path(directory) / seal_mod.SEAL
