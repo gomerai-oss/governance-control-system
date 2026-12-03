@@ -204,6 +204,18 @@ class EndChallengeModelTests(unittest.TestCase):
         self.assertEqual(challenge.ar_lines(summary),
                          ("AR P1: handled — the rollback is in §4", "AR P3: out of reach, later"))
 
+    def test_v149_a3s_answers_are_read_inline_too(self):
+        """MISSION-ROUTER-001 Amendment 029: M-METHOD-005's A3 wrote its three answers in one paragraph."""
+        summary = ("Spot-checked citations still match. AR P1: handled — no Amendment 071 citation remains. "
+                   "AR P2: handled — WRITING-A-PLAN states it. AR P3: still present — LOOP.md omits it.\nNext line.")
+        self.assertEqual(challenge.ar_lines(summary),
+                         ("AR P1: handled — no Amendment 071 citation remains.",
+                          "AR P2: handled — WRITING-A-PLAN states it.", "AR P3: still present — LOOP.md omits it."))
+        self.assertEqual(list(challenge.ar_answers(summary)), ["P1", "P2", "P3"])
+        for lookalike in ("DEAR P1: handled it", "AR P1: handledly", "AR P1 handled", "ar P1: handled"):
+            with self.subTest(lookalike):
+                self.assertEqual(challenge.ar_lines(lookalike), ())
+
 
 # --------------------------------------------------------------- end to end
 class ChallengeRouterTests(unittest.TestCase):
@@ -507,6 +519,23 @@ class EndChallengeRouterTests(unittest.TestCase):
         self.assertIn("AR P1: still present", note)
         files.pop(challenge.round_json(MID, 1))
         self.assertEqual(MissionRouter._open_points_note(fake, state), "")
+
+    def test_v149_the_done_comment_names_each_open_point_with_its_answer_or_none(self):
+        from mission_router.state import DONE, MissionState
+        doc = json.loads(challenge_doc(1, "a" * 40))
+        doc["points"] = [dict(doc["points"][0], id=i) for i in ("P1", "P2", "P3")]
+        verdict = json.dumps({"schema": "mission-verdict-v1", "mission_id": MID, "round": 1, "verdict": "PASS",
+                              "reviewed_sha": "c" * 40, "findings": [],
+                              "summary": "Fine. AR P1: handled — fixed in §2. AR P3: out of reach — later. "
+                                         "AR P9: handled — not an open point"})
+        files = {challenge.round_json(MID, 1): json.dumps(doc), verdict_path(MID, 1): verdict}
+        fake = SimpleNamespace(gh=SimpleNamespace(file_at=lambda path, sha: files.get(path)), log=lambda m: None)
+        note = MissionRouter._open_points_note(fake, MissionState(MID, DONE, round=1, landed_sha="d" * 40))
+        self.assertIn("CHALLENGE (P1, P2, P3)", note)
+        listed = [line for line in note.splitlines() if line.startswith("- ")]
+        self.assertEqual(listed, ["- AR P1: handled — fixed in §2.",
+                                  "- AR P2: A3's verdict gives no line on it; read its summary.",
+                                  "- AR P3: out of reach — later."])
 
 
 class ChallengesDueTests(unittest.TestCase):

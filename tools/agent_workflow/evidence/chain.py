@@ -51,8 +51,12 @@ class Chain:
         existing = read(self.path) if self.path.is_file() else []
         self.seq = len(existing)
         self.head = rec_mod.digest(existing[-1]) if existing else rec_mod.genesis(run)
+        # A chain is one schema throughout (Amendment 073): new records are v2, so a v1 chain takes no more.
+        self.schema = existing[0].get("schema") if existing else rec_mod.SCHEMA
 
     def append(self, *, time: Optional[str] = None, **fields: Any) -> Dict[str, Any]:
+        if self.schema != rec_mod.SCHEMA:
+            raise EvidenceError(f"run {self.run}'s chain is {self.schema}; a {rec_mod.SCHEMA} record cannot join it")
         record = rec_mod.make(run=self.run, seq=self.seq, prev=self.head, time=time or now(), **fields)
         with self.path.open("ab") as fh:
             fh.write(canonical_bytes(record) + b"\n")

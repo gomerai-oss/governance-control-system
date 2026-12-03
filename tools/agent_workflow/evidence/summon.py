@@ -169,6 +169,10 @@ def summon(store: Path, git: Path, repository: str, pr: int, pulls: Callable[[in
         stages, records = [], []
     else:
         everything = read_store(store)
+        # The PR's repository's own: a record naming another repository the hub serves (Amendment 073) is not of
+        # this PR, whatever its mission; a v1 record names none, and was written before a hub served others.
+        everything = {n: [r for r in rs if r["subject"].get("repo") in (None, repository)]
+                      for n, rs in everything.items()}
         mine = {n: rs for n, rs in everything.items() if any(r["subject"]["mission"] == mission for r in rs)}
         # This mission's own records: a router chain also holds other missions' records, whose landing attestations
         # cite chains that are not in this pack.
@@ -365,7 +369,8 @@ def readme(manifest: Mapping) -> str:
     lines += ["", "## Checking it by hand", "",
               "1. `sha256sum` each file and compare with `manifest.json` `files`.",
               "2. Each record line is canonical JSON; each record's `prev` is the SHA-256 of the line before (the first's "
-              "is the SHA-256 of `{\"run\":\"<chain>\",\"schema\":\"evidence-record-v1\"}` in canonical form).",
+              "is the SHA-256 of `{\"run\":\"<chain>\",\"schema\":\"<the chain's schema>\"}` in canonical form, the schema "
+              "`evidence-record-v1` or, with the repository in each record's subject, `evidence-record-v2`).",
               "3. Each `seal.json` signs the chain's head and count with the key in `evidence/key.json`.",
               "4. `git clone repo.bundle repo && cd repo && git diff --binary --no-renames --no-ext-diff --no-textconv "
               "<base> <head> | sha256sum` gives each stage's sealed `change.patch` digest.",

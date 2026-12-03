@@ -78,12 +78,16 @@ def verify_run(directory: Path, run: str, keys: Mapping[str, str]) -> tuple:
         records = chain_mod.read(path)
     except EvidenceError as exc:
         raise Refused(f"run {run}: {exc}") from None
-    expected = rec_mod.genesis(run)
+    # The chain's schema is its first record's; an empty chain is sealed at either schema's genesis (Amendment 073).
+    schema = records[0].get("schema") if records else None
+    expected = rec_mod.genesis(run, schema) if schema in rec_mod.SCHEMAS else rec_mod.genesis(run)
     for n, rec in enumerate(records):
         where = f"{run}/{n}"
         found = rec_mod.problems(rec)
         if found:
             raise Refused(f"record {where}: {'; '.join(found)}")
+        if rec["schema"] != schema:
+            raise Refused(f"record {where}: is {rec['schema']} in a chain of {schema}: a chain is one schema")
         if rec["subject"]["run"] != run:
             raise Refused(f"record {where}: belongs to run {rec['subject']['run']}, not {run}")
         if rec["seq"] != n:
@@ -113,7 +117,7 @@ def verify_run(directory: Path, run: str, keys: Mapping[str, str]) -> tuple:
         raise Refused(f"run {run}: the seal is for run {signed['run']}")
     if signed["count"] != len(records):
         raise Refused(f"run {run}: the seal covers {signed['count']} records, the chain has {len(records)}")
-    if signed["head"] != expected:
+    if signed["head"] != expected and not (not records and signed["head"] == rec_mod.genesis(run, rec_mod.SCHEMA_V1)):
         raise Refused(f"run {run}: the seal's head does not match the chain: the last record was changed")
     return records, True
 
@@ -151,9 +155,13 @@ def _fetch_commit(git: Path, sha: str) -> None:
 
 
 def _check_content(records, index: Optional[Dict[str, Path]], git: Optional[Path], report: "Report",
-                   seen: set, fetch: bool = False) -> None:
+                   seen: set, fetch: bool = False, own: str = "",
+                   clones: Optional[Mapping[str, Path]] = None) -> None:
     """The recorded digests against what is still held (§3m item 5): files, and commits in git. With ``fetch``, a
-    commit the clone lacks is asked of its ``origin`` by id before it is refused (the checker; Amendment 045)."""
+    commit the clone lacks is asked of its ``origin`` by id before it is refused (the checker; Amendment 045).
+
+    ``git`` is a clone of ``own``. A record naming another repository the hub serves (Amendment 073) has its commit
+    checked in ``clones``; with no clone of that repository, it is refused: a commit is never passed unchecked."""
     from evidence.producer import file_digest  # producer imports this module
     for rec in records:
         for side in ("inputs", "outputs"):
@@ -165,15 +173,22 @@ def _check_content(records, index: Optional[Dict[str, Path]], git: Optional[Path
                     raise Refused(f"record {rec['id']}: {name} does not match its recorded digest")
                 report.files_checked += 1
         sha = rec["subject"]["commit"]
-        if git is not None and sha and sha not in seen:
-            if not _has_commit(git, sha) and fetch and _SHA_RE.fullmatch(sha):
+        where = rec["subject"].get("repo")
+        clone = git
+        if git is not None and sha and own and where and where != own:
+            if not clones or where not in clones:
+                raise Refused(f"record {rec['id']}: its commit is in {where}, and this check has no clone of it")
+            clone = Path(clones[where])
+        if clone is not None and sha and (where, sha) not in seen:
+            if not _has_commit(clone, sha) and fetch and _SHA_RE.fullmatch(sha):
                 try:
-                    _fetch_commit(git, sha)
+                    _fetch_commit(clone, sha)
                 except subprocess.TimeoutExpired:
                     pass
-            if not _has_commit(git, sha):
-                raise Refused(f"record {rec['id']}: commit {sha[:12]} is not in the repository")
-            seen.add(sha)
+            if not _has_commit(clone, sha):
+                raise Refused(f"record {rec['id']}: commit {sha[:12]} is not in the repository"
+                              + (f" {where}" if clone is not git else ""))
+            seen.add((where, sha))
             report.commits_checked += 1
 
 
@@ -200,7 +215,7 @@ def _withdrawals_elsewhere(base: Path, runs: set, keys: Mapping[str, str]) -> Li
 
 def verify_store(store: Path, keys: Mapping[str, str], run: Optional[str] = None,
                  require_seal: bool = False, files: Optional[Path] = None, git: Optional[Path] = None,
-                 fetch: bool = False) -> Report:
+                 fetch: bool = False, own: str = "", clones: Optional[Mapping[str, Path]] = None) -> Report:
     report = Report()
     seen: set = set()
     index = None
@@ -213,7 +228,7 @@ def verify_store(store: Path, keys: Mapping[str, str], run: Optional[str] = None
     try:
         for name in names:
             records, sealed = verify_run(base / name, name, keys)
-            _check_content(records, index, git, report, seen, fetch)
+            _check_content(records, index, git, report, seen, fetch, own, clones)
             report.runs += 1
             report.records += len(records)
             if not sealed:

@@ -77,8 +77,10 @@ def log_lines(path: Path) -> Iterator[Tuple[int, str, Optional[dict]]]:
 class Recorder:
     """Appends records to this job's chain. Disabled (records nothing) when the job set no chain."""
 
-    def __init__(self, directory: Optional[Path], run: str, warn=None):
+    def __init__(self, directory: Optional[Path], run: str, warn=None, repo: Optional[str] = None):
         self.enabled = directory is not None and bool(run)
+        # The repository a record concerns unless it names another (Amendment 073): the workflow's own, the hub's.
+        self.repo = repo or None
         self.warn = warn or (lambda m: print(f"::warning::{m}", file=sys.stderr))
         self.chain: Optional[chain_mod.Chain] = None
         self.failed = False
@@ -94,7 +96,7 @@ class Recorder:
     @classmethod
     def from_env(cls, environ: Mapping[str, str] = os.environ, warn=None) -> "Recorder":
         directory, run = environ.get(DIR_ENV, ""), environ.get(RUN_ENV, "")
-        return cls(Path(directory) if directory and run else None, run, warn)
+        return cls(Path(directory) if directory and run else None, run, warn, environ.get("GITHUB_REPOSITORY") or None)
 
     def _fail(self, exc: Exception) -> None:
         self.failed = True
@@ -106,6 +108,7 @@ class Recorder:
         Returns it, or None when disabled or when it could not be written."""
         if self.chain is None:
             return None
+        fields.setdefault("repo", self.repo)
         try:
             return self.chain.append(**fields)
         except (OSError, EvidenceError) as exc:

@@ -264,7 +264,12 @@ class WorkflowTests(unittest.TestCase):
         for line in text.splitlines():
             if "${{ inputs." in line:
                 with self.subTest(line=line.strip()):
-                    self.assertRegex(line.strip(), r"^PR: \$\{\{ inputs\.pr \}\}$", "the input only through the env")
+                    self.assertRegex(line.strip(), r"^(PR: \$\{\{ inputs\.pr \}\}|JOB_REPO: \$\{\{ inputs\.repo \}\})$",
+                                     "the input only through the env")
+        # the repository input is read only by the served-repository check, which refuses one the hub does not serve
+        # (MISSION-ROUTER-001 Amendment 031)
+        self.assertEqual(text.count("$JOB_REPO"), 1)
+        self.assertIn('run: python3 -B -m mission_router.served target --repo "$JOB_REPO"', text)
         self.assertIn("name: epap-pack-pr-${{ steps.pr.outputs.number }}", text)
         self.assertIn("EVIDENCE_RUN=gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-summon", text)
         from evidence import record, sweep

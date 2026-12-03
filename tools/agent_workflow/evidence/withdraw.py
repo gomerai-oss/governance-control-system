@@ -169,7 +169,8 @@ def run(store: Path, names: List[str], reason: str, environ: Mapping[str, str], 
         done = recorder.record(actor=login, account_id=account, action=ACTION, result="done",
                                reason=f"withdrawn by HITL: {reason}", authority_kind="hitl_command",
                                authority_ref=ref, mission=s["mission"], round_n=s["round"], pr=s["pr"],
-                               commit=s["commit"], inputs={"reason": _digest(reason)}, withdraws=target)
+                               commit=s["commit"], inputs={"reason": _digest(reason)}, withdraws=target,
+                               **({"repo": s["repo"]} if s.get("repo") else {}))
         if done is None:
             raise EvidenceError(f"the withdrawal of {target['id']} could not be recorded; see the warning above")
     out["written"] = True

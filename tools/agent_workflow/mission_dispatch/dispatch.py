@@ -86,6 +86,7 @@ from mission_router.model import (
 )
 from mission_router import challenge as challenge_mod
 from mission_router.github import GitHubError
+from mission_router.served import REPO_RE
 from mission_router.gate import INSTRUCTION_FAMILIES, classify_or_raise
 from router_spec002.policy import load_tables, normalize_path
 from mission_router.state import AWAIT_A2, AWAIT_A3, PAUSED, MissionState
@@ -178,6 +179,7 @@ class Job:
     build_sha: str = ""  # A3: the A2 merge commit under review; differs from base_sha on a HITL re-review (Amendment 004)
     model: str = ""  # the plan's model for this role, or "" for the runtime's default (Amendment 006)
     notes: str = ""  # A2/A3: HITL's `/mission note`s on the tracking issue, rendered (Amendment 025)
+    repo: str = ""  # the repository the mission lives in, when the hub serves it; "" is the hub (router Amendment 030)
 
     @property
     def key(self) -> str:
@@ -216,7 +218,8 @@ class Job:
               and isinstance(data["build_sha"], str) and (data["build_sha"] == "" or SHA_RE.fullmatch(data["build_sha"]))
               and (data["model"] == "" or valid_model(data["runtime"], data["model"]))
               and isinstance(data["notes"], str) and len(data["notes"]) <= NOTES_MAX_CHARS
-              and (data["notes"] == "" or data["role"] in ("A2", "A3")))
+              and (data["notes"] == "" or data["role"] in ("A2", "A3"))
+              and _repo_ok(data["repo"]))
         if not ok:
             raise DispatchError("the job description is malformed")
         try:
@@ -225,6 +228,11 @@ class Job:
         except MissionInputError as exc:
             raise DispatchError(f"the job description is malformed: {exc}") from None
         return cls(**{**data, "build_scope": tuple(scope), "checks": tuple(checks)})
+
+
+def _repo_ok(value: object) -> bool:
+    """A job's repository: "" (the hub) or an owner/name the hub serves, checked again where the job runs."""
+    return isinstance(value, str) and (value == "" or bool(REPO_RE.fullmatch(value)))
 
 
 @dataclass(frozen=True)
@@ -240,6 +248,7 @@ class Survey:
     now: Optional[datetime] = None
     challenges: Mapping[str, object] = field(default_factory=dict)  # mission id -> router ChallengeDue (§3n item 3)
     notes: Callable[[str], str] = lambda mission_id: ""  # HITL's notes for the mission, rendered (Amendment 025)
+    repo: str = ""  # the served repository surveyed, or "" for the hub (router Amendment 030)
 
 
 def blocked_by_failure(comments: Sequence[dict], role: str, round_no: int, bot: str, hitl: set) -> bool:
@@ -448,7 +457,7 @@ def _plan_one(mid: str, ctx: object, survey: Survey, busy: set) -> Tuple[Optiona
                getattr(ctx, "landing", survey.default_branch),
                survey.feedback(mid, role, state.round)[:FEEDBACK_MAX_CHARS],
                (state.build_sha or base) if role == "A3" else "", assignment.model or "",
-               survey.notes(mid)[:NOTES_MAX_CHARS]), None
+               survey.notes(mid)[:NOTES_MAX_CHARS], survey.repo), None
 
 
 def plan_challenges(survey: Survey, busy: set) -> Tuple[List[Job], List[str]]:
@@ -488,7 +497,8 @@ def _plan_challenge(mid: str, due: object, survey: Survey, busy: set) -> Tuple[O
                       "PR to start it again) or the plan PR could not be read")
     return Job(mid, CHALLENGE_ROLE, n, assignment.agent, login, assignment.runtime, due.plan_head,
                tuple(manifest.build_scope), manifest.title, (), challenge_mod.plan_branch(mid),
-               survey.feedback(mid, CHALLENGE_ROLE, n)[:FEEDBACK_MAX_CHARS], "", assignment.model or ""), None
+               survey.feedback(mid, CHALLENGE_ROLE, n)[:FEEDBACK_MAX_CHARS], "", assignment.model or "", "",
+               survey.repo), None
 
 
 def still_wanted(job: Job, survey: Survey) -> Optional[str]:
@@ -2041,6 +2051,7 @@ class LandJob:
     agent: str
     login: str
     head_sha: str
+    repo: str = ""  # as Job.repo (router Amendment 030)
 
     @property
     def branch(self) -> str:
@@ -2055,7 +2066,8 @@ class LandJob:
                 and isinstance(data["stack_id"], str) and STACK_ID_RE.fullmatch(data["stack_id"])
                 and isinstance(data["agent"], str) and AGENT_RE.fullmatch(data["agent"])
                 and isinstance(data["login"], str) and BOT_LOGIN_RE.fullmatch(data["login"])
-                and isinstance(data["head_sha"], str) and SHA_RE.fullmatch(data["head_sha"])):
+                and isinstance(data["head_sha"], str) and SHA_RE.fullmatch(data["head_sha"])
+                and _repo_ok(data["repo"])):
             raise DispatchError("the landing job description is malformed")
         return cls(**data)
 
@@ -2066,7 +2078,7 @@ def plan_landings(survey: Survey) -> List[LandJob]:
     for sid, status in sorted(survey.stacks.items()):
         if status.status != "READY" or status.landing_pr_open or not status.head or not status.lander:
             continue
-        jobs.append(LandJob(sid, status.lander[0], status.lander[1], status.head))
+        jobs.append(LandJob(sid, status.lander[0], status.lander[1], status.head, survey.repo))
     return jobs
 
 

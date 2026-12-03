@@ -21,6 +21,7 @@ from .gate import (MERGE, REJECT, WAIT, WAIT_APPROVAL, CapturePR, Decision, File
                    instruction_plan_findings)
 from . import challenge as challenge_mod
 from . import landing as landing_mod
+from . import served as served_mod
 from .accounts import AccountGuard, GuardedGitHub, config_accounts, identity_mode
 import os
 
@@ -218,6 +219,14 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         lessons_mod.config(config)  # MISSION-DISPATCH-001 Amendment 069: likewise
     except lessons_mod.LessonsError as exc:
         raise ValueError(str(exc)) from None
+    try:  # MISSION-ROUTER-001 Amendment 030: the repositories this hub serves, each checked like the hub's own
+        for name in served_mod.repos(config):
+            effective = served_mod.effective(config, name)
+            landing_mod.path_check(effective)
+            landing_mod.checks(effective)
+            lessons_mod.config(effective)
+    except (served_mod.ServedError, lessons_mod.LessonsError) as exc:
+        raise ValueError(str(exc)) from None
     store = config.get("evidence_store")
     if store is not None and not (isinstance(store, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", store)):
         raise ValueError("config.json: evidence_store must be owner/name")
@@ -290,7 +299,10 @@ def check_summary(reasons, title: str) -> str:
 class MissionRouter:
     def __init__(self, gh: GitHub, config: dict, classify: Callable[[str], str], dry_run: bool = False,
                  log: Callable[[str], None] = print, now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-                 recorder=None) -> None:
+                 recorder=None, hub: Optional[GitHub] = None, hub_branch: Optional[str] = None) -> None:
+        """``gh`` works in the repository the missions live in. ``hub`` is the repository the pipeline itself lives
+        in, when that is another one (MISSION-ROUTER-001 Amendment 030): the identity registry is read there, and
+        the agent workflow and the clock are started there. Without it the router serves its own repository."""
         # Every record GitHub returns passes the account-ID check before any rule reads it (Amendment 011).
         self.identity_mode = identity_mode(config)
         self.quarantine_mode = quarantine.mode(config)  # Amendment 012
@@ -300,11 +312,15 @@ class MissionRouter:
         self._loops: Dict[Tuple[str, str], challenge_mod.LoopStatus] = {}
         self.guard = AccountGuard(self.identity_mode, lambda message: self.log(message))
         self.gh = GuardedGitHub(gh, self.guard)
+        self.hub = self.gh if hub is None else GuardedGitHub(hub, self.guard)
         self._accounts = config_accounts(config)
         self.now = now
         self.hitl = {login.casefold() for login in config["hitl_logins"]}
         self.bot = config["bot_login"]
+        # The App whose checks the router trusts: GitHub Actions in the hub, the router App in a served repository.
+        self.check_app = str(config.get("trusted_check_app") or "github-actions")
         self.main = config["default_branch"]
+        self.hub_main = hub_branch or self.main  # the hub's default branch: its registry and workflows are there
         self.agents = dict(config["agents"])
         self.registry_path = config["identity_registry"]
         # Tracking issues recorded before the router marked them on the plan PR (spec section 1).
@@ -639,7 +655,7 @@ class MissionRouter:
         """Agent -> GitHub App bot login, for agents ACTIVE in the identity registry on the default branch."""
         if self._ids is None:
             try:
-                text = self.gh.file_at(self.registry_path, self.main)
+                text = self.hub.file_at(self.registry_path, self.hub_main)
                 statuses, accounts = parse_identity_registry(text), parse_identity_accounts(text)
             except MissionInputError as exc:
                 self.log(f"identity registry unusable, no agent may act: {exc}")
@@ -1443,7 +1459,7 @@ class MissionRouter:
     def _sealed(self, sha: str) -> bool:
         """Whether the seal job set ``evidence-sealed`` on ``sha``: every chain of the run that published it is sealed
         and in the store (MISSION-DISPATCH-001 §3m item 6)."""
-        return any((r.get("app") or {}).get("slug") == "github-actions" and r.get("status") == "completed"
+        return any((r.get("app") or {}).get("slug") == self.check_app and r.get("status") == "completed"
                    and r.get("conclusion") == "success" for r in self.gh.check_runs(sha, SEALED_CHECK))
 
     def _evidence_hold(self, decision: Decision, ref: StageRef, head_sha: str) -> Decision:
@@ -1462,7 +1478,7 @@ class MissionRouter:
     def _scan_run(self, sha: str) -> Optional[dict]:
         """The newest ``security-scan`` run on ``sha`` from GitHub Actions (the secscan report job), if any."""
         ours = [r for r in self.gh.check_runs(sha, secscan.CHECK_NAME)
-                if (r.get("app") or {}).get("slug") == secscan.CHECK_APP]
+                if (r.get("app") or {}).get("slug") == self.check_app]
         return max(ours, key=lambda r: int(r.get("id") or 0)) if ours else None
 
     def _scan_settled(self, sha: str, issue: Optional[dict]) -> Tuple[Optional[dict], Optional[dict]]:
@@ -1528,7 +1544,7 @@ class MissionRouter:
     def _publish_check(self, sha: str, outcome: str, title: str, summary: str) -> None:
         """Set this router's ``route-handoff-block`` result on ``sha``; skipped when it already says the same."""
         status, conclusion = ("in_progress", None) if outcome == "pending" else ("completed", outcome)
-        ours = [r for r in self.gh.check_runs(sha, CHECK_NAME) if (r.get("app") or {}).get("slug") == "github-actions"]
+        ours = [r for r in self.gh.check_runs(sha, CHECK_NAME) if (r.get("app") or {}).get("slug") == self.check_app]
         if ours:  # branch protection reads the newest run, so only that one can make a republish unnecessary
             newest = max(ours, key=lambda r: int(r.get("id") or 0))
             if (newest.get("status"), newest.get("conclusion"), (newest.get("output") or {}).get("title")) == (status, conclusion, title):
@@ -1595,7 +1611,8 @@ class MissionRouter:
 
     def _open_points_note(self, state: MissionState) -> str:
         """For a DONE comment (§6a, Amendment 020): when the approved plan carried open AR points, A3's line on each,
-        from its PASS verdict, quarantined. Empty otherwise, or when it cannot be read."""
+        from its PASS verdict, quarantined, and each point A3 gave no line named (Amendment 029). Empty otherwise, or
+        when it cannot be read."""
         if state.stage != DONE or not state.landed_sha:
             return ""
         mid, sha = state.mission_id, state.landed_sha
@@ -1603,17 +1620,17 @@ class MissionRouter:
             found = challenge_mod.open_points(lambda path: self.gh.file_at(path, sha), mid)
             if found is None:
                 return ""
-            ids = ", ".join(p.id for p in found.challenge.points)
+            points = [p.id for p in found.challenge.points]
             text = self.gh.file_at(verdict_path(mid, state.round), sha)
-            lines = challenge_mod.ar_lines(parse_verdict(text, mid, state.round).summary) if text is not None else ()
+            answers = challenge_mod.ar_answers(parse_verdict(text, mid, state.round).summary) if text is not None else {}
         except (GitHubError, MissionInputError) as exc:
             self.log(f"{mid}: open AR points not read for the DONE comment: {exc}")
             return ""
-        head = (f"\n\nHITL approved the plan over AR's round {found.round} CHALLENGE ({ids}). A3's word on each, "
-                "advisory:\n\n")
-        if not lines:
-            return head + "- A3's verdict gives no line on them; read its summary.\n"
-        return head + "".join(f"- {quarantined(line)}\n" for line in lines)
+        head = (f"\n\nHITL approved the plan over AR's round {found.round} CHALLENGE ({', '.join(points)}). A3's word on "
+                "each, advisory:\n\n")
+        return head + "".join(f"- {quarantined(answers[i])}\n" if i in answers
+                              else f"- AR {quarantined(i)}: A3's verdict gives no line on it; read its summary.\n"
+                              for i in points)
 
     def _start_agent(self, state: MissionState, manifest: Optional[Manifest]) -> None:
         """Ask the Mission Agent workflow to start the role the mission now waits on.
@@ -1627,7 +1644,7 @@ class MissionRouter:
             return
         try:
             self._write(f"start {AGENT_WORKFLOW} for {state.mission_id} {role}",
-                        lambda: self.gh.dispatch_workflow(AGENT_WORKFLOW, self.main), "router.dispatch",
+                        lambda: self.hub.dispatch_workflow(AGENT_WORKFLOW, self.hub_main), "router.dispatch",
                         mission=state.mission_id, round_n=state.round)
         except GitHubError as exc:
             self.log(f"{state.mission_id}: could not start {AGENT_WORKFLOW}; the clock's fallback will: {exc}")
@@ -1641,14 +1658,15 @@ class MissionRouter:
                 mission: Optional[str] = None, round_n: Optional[int] = None, pr: Optional[int] = None,
                 commit: Optional[str] = None, inputs: Optional[dict] = None, outputs: Optional[dict] = None) -> None:
         """One record in this sweep's chain (MISSION-DISPATCH-001 §3m item 1). The router's own records name the bot
-        with its configured account ID; a HITL command's names the commenter with the ID GitHub gave."""
+        with its configured account ID; a HITL command's names the commenter with the ID GitHub gave. Each names the
+        repository the router works in (MISSION-DISPATCH-001 Amendment 073), a served one's or the hub's."""
         if self.dry_run or not self.evidence.enabled:
             return
         name = actor or self.bot
         self.evidence.record(actor=name, account_id=account if actor else self._accounts.get(self.bot.casefold()),
                              action=action, result=result, reason=reason, authority_kind=authority[0],
                              authority_ref=authority[1], mission=mission, round_n=round_n, pr=pr,
-                             commit=commit if commit and len(commit) == 40 else None,
+                             commit=commit if commit and len(commit) == 40 else None, repo=self.gh.repo,
                              inputs=inputs or {}, outputs=outputs or {})
 
     def _write(self, what: str, fn, action: str = "router.issue", **subject):
@@ -1949,7 +1967,7 @@ class MissionRouter:
                                   "the router then lands the whole stack."):
                 try:
                     self._write(f"start {AGENT_WORKFLOW} to land stack {status.stack_id}",
-                                lambda: self.gh.dispatch_workflow(AGENT_WORKFLOW, self.main), "router.dispatch")
+                                lambda: self.hub.dispatch_workflow(AGENT_WORKFLOW, self.hub_main), "router.dispatch")
                 except GitHubError as exc:
                     self.log(f"stack {status.stack_id}: could not start {AGENT_WORKFLOW}; the clock's fallback will: {exc}")
 

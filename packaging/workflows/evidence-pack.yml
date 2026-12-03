@@ -18,6 +18,10 @@ on:
       pr:
         description: "The number of the PR whose evidence pack to summon"
         required: true
+      repo:
+        description: "owner/name of a repository this hub serves, when the PR is there (empty: this repository)"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -91,6 +95,40 @@ jobs:
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
             git clone --quiet --depth 1 "https://github.com/$STORE.git" "$RUNNER_TEMP/store"
 
+      - name: Name the PR's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        if: steps.store.outputs.full != ''
+        env:
+          JOB_REPO: ${{ inputs.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: steps.store.outputs.full != '' && steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-pull-requests: read
+
+      - name: Clone the served repository, with its whole history and PR heads (MISSION-ROUTER-001 Amendment 031)
+        if: steps.store.outputs.full != '' && steps.target.outputs.served == 'true'
+        env:
+          SERVED_TOKEN: ${{ steps.reader.outputs.token }}
+          OWNER: ${{ steps.target.outputs.owner }}
+          NAME: ${{ steps.target.outputs.name }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$SERVED_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git clone --quiet "https://github.com/$OWNER/$NAME.git" "$RUNNER_TEMP/served"
+          git -C "$RUNNER_TEMP/served" fetch --quiet --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'
+
       - name: Fetch this repository's PR heads (a stage branch is deleted once merged; its commit stays on its PR)
         if: steps.store.outputs.full != ''
         env:
@@ -107,12 +145,17 @@ jobs:
         if: steps.store.outputs.full != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.reader.outputs.token }}
           PR: ${{ steps.pr.outputs.number }}
+          SERVED: ${{ steps.target.outputs.served }}
+          TARGET: ${{ steps.target.outputs.owner }}/${{ steps.target.outputs.name }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/pack"
-          python3 -B -m evidence summon --pr "$PR" --repo "$GITHUB_REPOSITORY" --store "$RUNNER_TEMP/store" \
-            --git tooling --out "$RUNNER_TEMP/pack/epap-pack-pr-$PR" | tee -a "$GITHUB_STEP_SUMMARY"
+          git="tooling"
+          if [ "$SERVED" = "true" ]; then git="$RUNNER_TEMP/served"; fi
+          python3 -B -m evidence summon --pr "$PR" --repo "$TARGET" --store "$RUNNER_TEMP/store" \
+            --git "$git" --out "$RUNNER_TEMP/pack/epap-pack-pr-$PR" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Hand the pack to HITL (the run's artifact, kept 90 days)
         if: steps.store.outputs.full != ''

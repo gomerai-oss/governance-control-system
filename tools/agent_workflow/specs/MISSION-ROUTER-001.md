@@ -256,6 +256,112 @@ mission clock):** the router's 5-minute sweep runs only while machines work on a
   about 50 runs a day per repository instead of about 400. While the clock is on, the runs are those of before.
 
 Vectors 146, 147 and 148.
+
+**Amendment 029 (2026-11-30, HITL direction: "Fix it"):** A3's word on each open AR point is read wherever A3 wrote
+it, and a point with none is named.
+- **What was found:** M-METHOD-005, the first mission approved over an open challenge since Amendment 020, landed
+  with "A3's verdict gives no line on them" in its DONE comment. A3's PASS summary held all three:
+  `AR P1: handled — ...`, `AR P2: ...` and `AR P3: ...`, written one after another in one paragraph.
+  `challenge.ar_lines` read an answer only at the start of a line, so it found none.
+- **The change:**
+  - **Reading:** an answer `AR <id>: handled|still present|out of reach ...` is read wherever it stands in the
+    summary. Inline, it runs to the next answer or the end of its line. An `AR` inside a word, or a status inside a
+    longer word, is not an answer.
+  - **The DONE comment** lists every open point:
+    - with A3's answer, quarantined, when there is one;
+    - "A3's verdict gives no line on it", when there is none.
+
+    An answer naming a point that was not open is not listed. Before this amendment, one missing answer among
+    others went unnoticed, and the comment said nothing of it.
+- **Not changed:** A3 is still asked for one line per point (MISSION-DISPATCH-001 §3n item 6), and the answers stay
+  advisory: never a FAIL or a BLOCKED on their own.
+
+Vector 149.
+
+**Amendment 030 (2026-11-30, HITL direction: "The GCS was never intended to be for every repo it serves. It was
+intended to serve every repo... A company is not going to duplicate the PR pipeline for the hundreds if not thousands
+of repos it might have. You need a new design and patch!", then "I approve your fix and plan."):** one pipeline, in
+one repository (the hub), serves many repositories. Part 1a: the router.
+- **What a served repository holds:** its own code and its `missions/`, so each mission's plan, verdicts and code
+  land together there, as before.
+  - **Nothing of the pipeline goes in it:** no workflow, no config, no router or dispatcher, no identity registry.
+  - **What it needs:** the hub's Apps installed, and branch protection on its default branch requiring the router's
+    checks.
+- **`config.json`, in the hub** (`mission_router/served.py`):
+  - **`served_repos`:** the repositories the hub serves, each with its own `default_branch`. Optionally each names
+    its own `landing_checks`, `landing_path_check`, `landing_branches`, `lessons`, and `policy_tables` (a path in
+    the hub).
+  - **`router_app`:** the App the hub acts through in a served repository, by login and account ID. It must not be
+    an agent's App: the router is not a seat.
+  - **Absent:** the hub serves only itself, exactly as before. The hub always serves itself.
+  - **A malformed entry** stops the router and the dispatcher, as every mode does. A served repository's landing
+    checks, path check and lessons key are checked like the hub's own.
+- **The effective config of a served repository:**
+  - **Kept from the hub:** HITL's logins and account IDs, the agents, the identity registry, every mode and the
+    evidence store.
+  - **Left out:** the hub's own records of its own missions (`tracking_issues`, `per_leg_stacks`, `l1_capture`),
+    and its own landing checks, path check, landing branches and lessons.
+  - **Taken from the served repository's entry:** its own settings.
+  - **The pipeline's own account:** the router App, whose comments, markers and merges the router recognises as
+    its own there.
+- **The router works in two repositories:**
+  - **In the served repository:** everything that concerns a mission (PRs, issues, comments, labels, branches,
+    merges, check runs and its files), through the router App's token.
+  - **In the hub:**
+    - it reads the identity registry, so one registry governs every served repository;
+    - it starts the Mission Agent workflow, on the hub's default branch;
+    - it switches the clock.
+- **One run sweeps them all** (`python3 -m mission_router --repo <hub>`):
+  - **The order:** the hub with `GITHUB_TOKEN` as before, then each served repository with `SERVED_TOKEN`, the
+    router App's token.
+  - **One evidence chain:** every router of the run appends to it.
+  - **A served repository whose missions cannot be listed** is left for the next run, and the others still run.
+  - **No `SERVED_TOKEN`:** no served repository is swept, the run fails, and the hub is still swept.
+  - **A mission ID in two repositories** is named in the run's log. The dispatcher starts neither (Amendment 030's
+    part 1b).
+- **One clock:** the hub's clock counts every served repository's missions, open PRs and recently closed mission PRs
+  as its own. It is switched, and its fallbacks started, in the hub alone.
+- **The completion check:** `mission_router.status --repo <served> --hub <hub>` reads the hub's registry. Without
+  `--hub`, a served repository is "cannot tell".
+- **Not yet:**
+  - no workflow passes `SERVED_TOKEN`, so a hub lists no served repository before part 2;
+  - the dispatcher (part 1b) and evidence records naming their repository (part 1c) follow.
+
+Vectors 150 to 153.
+
+**Amendment 031 (2026-12-02, part 2 of Amendment 030, under the same HITL approval "I approve your fix and plan."):**
+the workflows. A hub reaches the repositories it serves through two Apps of its own, and every token names exactly
+the repositories its job touches.
+- **Which repositories (`python3 -m mission_router.served`):**
+  - `list`: the count, the owner and the names of the repositories `served_repos` names. All of them must have one
+    owner: one App installation token reaches one owner's repositories. Two owners stop the router and dispatcher.
+  - `target --repo R`: a job's repository. Empty, or the hub's own, is the hub (`served=false`). A repository the
+    hub does not serve is refused, so a job cannot mint a token for it.
+  - The names come only from the hub's own `config.json` on its default branch, never from a mission or an input.
+- **Two Apps (HITL creates and installs both, on the served repositories only):**
+  - **The reader App:** contents, issues, pull requests and checks, read only. It may enter jobs that hold
+    agent-written content (the checks, baseline, agent, publish, land and scan jobs), because it can write nothing.
+    It plans, reads a served repository's PRs and checks, and clones it for the checks, the evidence check, the
+    seal and the evidence pack.
+  - **The router App** (`router_app`): it writes in a served repository: comments, labels, branches, merges, and the
+    router's checks (`route-handoff-block`, `evidence-sealed`). Its key is held only in the `mission-router`
+    environment (deployable from `main` only), whose jobs check out nothing but the hub's own tooling: the router
+    sweep and the clock (contents, issues, pull requests and checks write), the dispatcher's report (issues and pull
+    requests write), the security scan's report (pull requests and checks write) and the evidence-sealed mark
+    (checks write). Amendment 054 stands: no write-capable App key enters a job holding agent-written content.
+  - **The agents' Apps** are unchanged in what they ask; their token names the job's repository, the hub's or the
+    served one, and so must be installed on the served repositories too.
+- **Where the keys are held** (the credentials register, `credentials_register` in `config.json`): the reader key in
+  each environment of a job that mints it (`mission-served-reader` for plan, checks and baseline; `mission-runtime`,
+  `mission-agent-*`, `mission-secscan`, `evidence-verify`, `evidence-seal`); the router key in `mission-router`. The
+  credentials check holds every use to a row; `credentials_check/grants.json` holds each token step to its permissions
+  and to the closed list of repository expressions (the job's repository, the served ones, the evidence store).
+- **Without `served_repos`** no reader or router token is minted, every job's repository is the hub's own, and the
+  hub runs as before.
+- **Not yet:** the live proof (part 3: HITL creates the two Apps and a throwaway served repository; a trivial mission
+  lands there), then the Core and GCS sync with the hub-mode README (part 4).
+
+Vectors 154 to 156.
 **Amendment 009 (2026-10-25, HITL direction, HITL-approved pipeline patch):** the capacity queue is removed
 (Amendment 007 is superseded in full). No timer is consulted: jobs start in approval order, and a run whose
 runtime is out of compute is an ordinary failure, counting toward the 3 failures that block a stage for HITL
@@ -980,3 +1086,11 @@ The router enforces everything it can see. These settings live in GitHub and onl
 | 146 | A mission waiting on A2 or A3; an open plan, stage or landing PR; a plan branch with no PR, a mission waiting on HITL; a mission PR closed 29 and 31 minutes ago | The clock is switched on, recorded first, and the fallbacks start; on; off, nothing started; on and cooling, off (Amendment 028) |
 | 147 | A fallback started 9 minutes ago, another still going; GitHub refusing to switch the clock on, to read its state, to switch it off, to start a fallback; no clock workflow; a dry run | Neither started; the run fails each time; the next sweep tries again; the next sweep tries again; no clock; nothing switched (Amendment 028) |
 | 148 | `mission-clock.yml`, `mission-router.yml`, `mission-agent.yml` and `evidence-seal.yml` | The clock is the router's sweep step for step in the same concurrency group, every 5 minutes; the router's schedule is every 30; the agent has none; the seal workflow only the daily deep sweep, and the sweep with `sweep=true`; the clock is sealed and checked like the router (Amendment 028) |
+| 149 | A3's answers on their own lines, inline in one paragraph, and lookalikes (`DEAR P1: handled`, `AR P1: handledly`); a DONE comment whose A3 answered one open point inline, not another, and a point that was not open | Each read, in order, each running to the next answer or the line's end; none read; the answered point quoted, the unanswered one named, the other not listed (Amendment 029) |
+| 150 | No `served_repos`; each malformed entry (no `router_app`, not owner/name, no branch, an unknown key, a `policy_tables` path out of the hub, a name twice, a bad login, an agent's App); a served repository's landing checks not a list; a served repository's effective config | The hub alone; each refused; refused by `load_config`; the hub's HITL, agents and registry, its own records left out, the served settings in, the router App as the bot (Amendment 030) |
+| 151 | A mission in a served repository whose hub keeps the registry and the workflows; the same repository read as its own hub | Integration branch, tracking issue and merges in the served repository, the agent workflow started in the hub on its branch, A2's PR merged; no registry, and no agent may act (Amendment 030) |
+| 152 | A served repository with an open plan PR; one whose mission PR closed 3 minutes ago, against the hub alone | The hub's clock switched on in the hub, nothing written in the served repository; kept on, where the hub alone switches it off (Amendment 030) |
+| 153 | One run with a served repository; without `SERVED_TOKEN`; one served repository failing to list, another not; no `served_repos`; a served repository's own policy tables; the completion check of a served repository without and with `--hub` | Hub then served swept, one clock switch with both; hub swept, run fails; the other swept, run fails; the router of before; its tables loaded; "cannot tell", then the hub's registry read (Amendment 030) |
+| 154 | `served list` with two served repositories, with none; `served target` for the hub, empty, a served repository, one not served; two owners | Their owner and names; count 0; the hub, not served; the served one; refused; refused, "one owner" (Amendment 031) |
+| 155 | A grants row naming the job's repository, the served ones, the evidence store; one naming a matrix value, an input, a bare name, the owner | Each read; each refused as malformed (Amendment 031) |
+| 156 | Every router App token step; every reader App token step; every agent App token step | Only in `mission-router`, naming the job's or the served repositories, checking out only the hub's tooling; read only, in an environment; naming the job's repository and its owner (Amendment 031) |

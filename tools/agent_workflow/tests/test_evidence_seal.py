@@ -9,6 +9,8 @@ import json
 import subprocess
 import tempfile
 import unittest
+
+import yaml
 from pathlib import Path
 
 from epap import ed25519
@@ -441,8 +443,19 @@ class WorkflowTests(unittest.TestCase):
         seal_job, mark_job = text[text.index("\n  seal:\n"):text.index("\n  mark:\n")], text[text.index("\n  mark:\n"):]
         self.assertIn("environment: evidence-seal", seal_job)
         self.assertIn("secrets.EVIDENCE_SEAL_KEY", seal_job)
-        self.assertNotIn("secrets.", mark_job)
-        self.assertNotIn("environment:", mark_job)
+        # The mark job holds no secret where code runs; the router App's key (MISSION-ROUTER-001 Amendment 031) goes
+        # only to the token action, for the served repositories' evidence-sealed check, asking what the job's own
+        # GITHUB_TOKEN may do in the hub and nothing more.
+        jobs = yaml.safe_load(text)["jobs"]
+        mark = jobs["mark"]
+        self.assertEqual(mark["environment"], "mission-router")
+        holding = [st for st in mark["steps"] if "secrets." in json.dumps(st)]
+        self.assertEqual(len(holding), 1)
+        (mint,) = holding
+        self.assertTrue(mint["uses"].startswith("actions/create-github-app-token@"))
+        self.assertEqual(mint["with"]["private-key"], "${{ secrets.ROUTER_APP_PRIVATE_KEY }}")
+        asked = {k[len("permission-"):]: v for k, v in mint["with"].items() if k.startswith("permission-")}
+        self.assertEqual(asked, {k: v for k, v in mark["permissions"].items() if k != "contents"})
         on = text[text.index("\non:\n"):text.index("\npermissions:")]
         self.assertIn("schedule:", on)
         self.assertNotIn("workflow_run", on, "the sweep is the only way in (Amendment 047)")

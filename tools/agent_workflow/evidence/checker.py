@@ -14,7 +14,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, Mapping, Optional
+from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 from evidence import EvidenceError, producer
 from evidence import chain as chain_mod
@@ -50,12 +50,16 @@ AUTHORITY = "MISSION-DISPATCH-001 section 3m item 7"
 
 
 def check(store: Path, keys: Mapping[str, str], git: Optional[Path], recorder=None, worm=None,
-          retention_years: int = 0, worm_error: str = "", landing_branches=("main",), now: Optional[float] = None) -> dict:
+          retention_years: int = 0, worm_error: str = "", landing_branches=("main",), now: Optional[float] = None,
+          own: str = "", clones: Optional[Mapping[str, Tuple[Path, Sequence[str]]]] = None) -> dict:
     """``{"ok", "runs", "records", "commits", "unsealed", "awaiting", "withdrawn", "failures", "worm"}`` for the whole
     store. With ``worm`` (a declared WORM bucket), every stored file must also have its copy there, byte-identical and
     retained for ``retention_years``. A run with no seal is a failure unless its records were stored less than
     ``SEAL_GRACE_HOURS`` before ``now``: then it is listed in ``awaiting`` (Amendment 068)."""
-    report = verify.verify_store(Path(store), keys, require_seal=False, git=git, fetch=True)
+    # A record or landing in a repository the hub serves is checked in its own clone (``clones``: repository -> its
+    # clone and landing branches; MISSION-DISPATCH-001 Amendment 073). ``own`` names the repository ``git`` clones.
+    report = verify.verify_store(Path(store), keys, require_seal=False, git=git, fetch=True, own=own,
+                                 clones={repo: path for repo, (path, _) in (clones or {}).items()})
     failures = ([report.failure] if report.failure else []) + store_mod.history_problems(Path(store))
     awaiting = []
     if report.unsealed:
@@ -71,7 +75,7 @@ def check(store: Path, keys: Mapping[str, str], git: Optional[Path], recorder=No
                 failures.append(f"run {name}: not sealed {SEAL_GRACE_HOURS} hours after its records were stored")
     from evidence import pack as pack_mod
     # every landing attestation (§3m item 2): a landing GitHub refused, or never merged, is refused unless withdrawn
-    failures += pack_mod.store_problems(Path(store), keys, git, landing_branches)
+    failures += pack_mod.store_problems(Path(store), keys, git, landing_branches, own, clones)
     if worm_error:  # a declared WORM bucket the checker could not reach is a failure to verify, reported like any
         failures.append(f"the WORM copy could not be checked: {worm_error}")
     if worm is not None:

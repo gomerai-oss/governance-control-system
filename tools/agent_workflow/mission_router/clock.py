@@ -25,7 +25,7 @@ cannot be switched on fails the router's run, so it is seen.
 from __future__ import annotations
 
 import datetime
-from typing import Callable, Iterable, List, Mapping, Optional
+from typing import Callable, Iterable, List, Mapping, Optional, Sequence
 
 from .github import GitHubError
 from .model import parse_stack_branch, parse_stage_branch
@@ -79,15 +79,30 @@ def due(request: Callable, workflow: str, events: Iterable[str], now: datetime.d
     return not started or _minutes_since(max(started), now) >= FALLBACK_MINUTES
 
 
-def tick(router, states: Mapping[str, object], now: Optional[datetime.datetime] = None) -> List[str]:
+def tick(router, states: Mapping[str, object], now: Optional[datetime.datetime] = None,
+         others: Sequence[object] = ()) -> List[str]:
     """Switch the clock to what the missions need, and start the fallbacks while it is on. Returns what it did, for
-    the log. Raises ``ClockError`` when the clock must be on and GitHub would not switch it on."""
+    the log. Raises ``ClockError`` when the clock must be on and GitHub would not switch it on.
+
+    ``router`` is the hub's own (its ``gh`` is the hub); ``others`` are the routers of the repositories the hub
+    serves (MISSION-ROUTER-001 Amendment 030), whose missions and PRs count as the hub's own: one clock, in the hub,
+    for all of them."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     gh, done = router.gh, []
-    why = machine_active(states, getattr(router, "_open_prs", {}), getattr(router, "_landing_prs", {}))
+    routers = [router, *others]
+    open_prs: dict = {}
+    landing: dict = {}
+    for r in routers:
+        for mine, theirs in ((open_prs, getattr(r, "_open_prs", {})), (landing, getattr(r, "_landing_prs", {}))):
+            for key, prs in theirs.items():
+                mine.setdefault(key, []).extend(prs)
+    why = machine_active(states, open_prs, landing)
     if not why:
+        closed = None
         try:
-            closed = last_closed(gh.request)
+            for r in routers:
+                found = last_closed(r.gh.request)
+                closed = found if found and (closed is None or found > closed) else closed
         except GitHubError as exc:
             closed, why = None, [f"the closed PRs could not be read ({exc.status}); kept on"]
         if closed and _minutes_since(closed, now) < COOL_MINUTES:

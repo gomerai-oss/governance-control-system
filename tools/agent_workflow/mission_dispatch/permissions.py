@@ -17,7 +17,8 @@
 - ``grant_findings(table, workflows)``: every permission the mission workflows ask for, held to
   ``credentials_check/grants.json`` (item 4): a job over its row or with no row, a top level other than its row,
   ``write-all``, ``read-all`` or a computed ``permissions``, and an App-token step without the literal
-  ``repositories: ${{ steps.repo.outputs.name }}`` or asking for a permission its row does not list.
+  ``repositories: ${{ steps.repo.outputs.name }}`` (or the one its row names) or asking for a permission its row does
+  not list.
 """
 
 from __future__ import annotations
@@ -48,9 +49,12 @@ APP_TOKEN_ACTION = "actions/create-github-app-token@"
 GRANTS_TABLE = "credentials_check/grants.json"  # under the tooling tree (AUTHORITY with the rest of credentials_check/)
 GRANTS_SCHEMA = "workflow-grants-v1"
 THIS_REPOSITORY = "${{ steps.repo.outputs.name }}"  # the only repositories: an App-token step may name
-# ... unless its table row names another, from this closed list (ring 6: the evidence store, written by its own App).
+# ... unless its table row names another, from this closed list: the evidence store (ring 6, written by its own App);
+# and the job's repository or the repositories the hub serves, which ``python3 -m mission_router.served`` names from
+# the hub's own config.json and nothing else (MISSION-ROUTER-001 Amendment 031).
 REPOSITORIES_KEY = "(repositories)"
-OTHER_REPOSITORIES = ("${{ steps.store.outputs.name }}",)
+OTHER_REPOSITORIES = ("${{ steps.store.outputs.name }}", "${{ steps.target.outputs.name }}",
+                      "${{ steps.served.outputs.names }}")
 
 
 class PermissionsError(ValueError):
