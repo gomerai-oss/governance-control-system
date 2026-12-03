@@ -160,6 +160,11 @@ and its merge, signed so it can be checked later. Its code is in `tools/agent_wo
    | `mission-runtime` | none | `ANTHROPIC_API_KEY` (or `CLAUDE_CODE_OAUTH_TOKEN`) and/or `CURSOR_API_KEY` |
    | `evidence-seal` | `EVIDENCE_APP_ID`: the evidence App's ID | `EVIDENCE_APP_PRIVATE_KEY`: its `.pem` file. `EVIDENCE_SEAL_KEY` is set for you in step 8 |
    | `evidence-verify` | `EVIDENCE_READER_APP_ID`: the reader App's ID | `EVIDENCE_READER_PRIVATE_KEY`: its `.pem` file |
+   | `mission-router`, `mission-served-reader` | none | none |
+
+   **The last two hold nothing** until you serve other repositories (see "Serving other repositories"). Create them
+   now anyway: the router's sweep and every mission run use them. If a workflow names one before it exists, GitHub
+   creates it with no branch rule.
 
    Delete the `.pem` files afterwards. Where the page offers no "Allow administrators to bypass" checkbox (a private
    repository on GitHub Free), turn it off with the API, for each environment:
@@ -293,13 +298,14 @@ own code and its `missions/`. You do not copy GCS into it. It is off until you n
      (`gh api users/<app-slug>%5Bbot%5D --jq .id`).
 2. **Install the three agent Apps** on each served repository too: add it to their existing installation. Do not
    install the evidence Apps there.
-3. **Create the environments** `mission-router` and `mission-served-reader` in the hub, set up like step 6 (limited
-   to `main`). Then, in each environment the table names, set:
+3. **Set the keys** in the hub's environments (install step 6 created `mission-router` and
+   `mission-served-reader`). In each environment the table names, set:
    - the router App: variable `ROUTER_APP_ID` and secret `ROUTER_APP_PRIVATE_KEY`;
    - the reader App: variable `SERVED_READER_APP_ID` and secret `SERVED_READER_PRIVATE_KEY`, the same key in every
      one.
 
-   An environment a workflow names before you create it is made by GitHub with no branch rule. Check each one after.
+   Before placing a key, check that its environment is limited to `main`. One GitHub created by itself has no branch
+   rule.
 4. **Protect the served repository's default branch:** require the status check `route-handoff-block` from the
    **router App** (not GitHub Actions; in a served repository the router App posts it), and block force pushes and
    deletions.
