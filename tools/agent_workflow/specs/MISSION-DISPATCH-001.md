@@ -1238,6 +1238,77 @@ that means they need additional files then so be it."):** Core and GCS can switc
 
 Vector 309.
 
+**Amendment 072 (2026-11-30, with MISSION-ROUTER-001 Amendment 030, HITL direction: "I approve your fix and
+plan."):** the dispatcher serves the repositories its hub serves. Part 1b of one pipeline serving many repositories.
+- **Every job names its repository:** an agent job, a stack's landing job and a security scan each carry `repo`,
+  the served repository its mission lives in, or "" for the hub's own. A malformed name is refused when the job is
+  read back.
+- **Where a job's work is:** each step works in its job's repository, through its effective config (MISSION-ROUTER-001
+  Amendment 030): its own branch, landing checks, path policy and lessons, the hub's HITL, agents, registry and
+  modes, and the router App as the pipeline's own account.
+  - **A job naming any other repository** is refused at every step: a job may name only one the hub serves.
+  - **The hub's own client** (`GITHUB_TOKEN`) reads what lives in the hub: the identity registry, and this
+    workflow's own runs for the uncounted-attempt hold (Amendment 068).
+- **The tokens, for a served repository's job:**
+  - the due check, prepare, the report and the scan steps use `SERVED_TOKEN`, the router App's token for that
+    repository;
+  - publish and landing use `READ_TOKEN` and `AGENT_TOKEN`, minted for that repository;
+  - for the hub's own jobs, the tokens are those of before.
+- **One plan for everything:** the plan job surveys the hub, then each served repository through `SERVED_TOKEN`.
+  - **A served repository that cannot be read** is left for the next plan, and the others still plan.
+  - **Without `SERVED_TOKEN`,** no served repository is planned, and the log says so.
+- **A mission id is unique across a hub.** A mission's lanes, its job and artifact names, its busy check and its
+  evidence are keyed by its id. An id found in two of the repositories a hub serves starts in neither, and the
+  plan's log names both. Its scans are left out too.
+- **What stays in the hub:**
+  - provenance, policy CI's evidence graph of the hub;
+  - `/mission perform`, the app gateway's drafted calls, which a served repository's issue comment cannot start.
+- **Not yet:**
+  - the workflows mint and pass the served tokens in part 2;
+  - evidence records naming their repository follow in part 1c.
+
+Vectors 310 to 313.
+
+**Amendment 073 (2026-11-30, with MISSION-ROUTER-001 Amendment 030, HITL direction: "I approve your fix and plan."):**
+the evidence names the repository each action concerns, and a served repository's checks, landings and marks are its
+own. Part 1c of one pipeline serving many repositories.
+- **Records name their repository** (`evidence-record-v2`, `evidence/record.py`): the subject gains `repo`, the
+  owner/name the action concerns, or null.
+  - **Which repository:** the recorder names the workflow's own (`GITHUB_REPOSITORY`, the hub's) unless a record
+    names another. A served repository's router and its jobs' steps name the served repository.
+  - **A chain is one schema throughout,** and its genesis is bound to that schema. A chain mixing them is refused,
+    and a v1 chain takes no v2 record. Chains written before this amendment are v1 and still verify, as does an
+    empty chain sealed at either genesis.
+- **The router trusts its own App's checks** (`route-handoff-block`, `evidence-sealed`, `security-scan`):
+  - **in the hub:** GitHub Actions', as before;
+  - **in a served repository:** the router App's, which posts them there. Its effective config carries the App
+    (`trusted_check_app`). A hub's own config may not set it.
+  - **The same rule** applies to the scan's "already scanned" and to the sweep's re-mark.
+- **The seal job** (`evidence/sealer.py`):
+  - **Confirming a landing:** a landing whose record names a served repository is confirmed in it, through the
+    router App's `SERVED_TOKEN`.
+  - **Its attestation:** names that repository as the code that landed, and the hub's seal workflow as the builder.
+  - **Without `SERVED_TOKEN`:** the landing's run is refused and stays unsealed, so the next sweep tries again.
+- **The mark:** each PR a run published in a served repository is marked there through `SERVED_TOKEN`. One it
+  cannot reach is listed, the mark step fails, and the PR stays held.
+- **The sweep** re-marks an open stage PR of each served repository whose head has no `evidence-sealed` from the
+  router App, as Amendment 049 does in the hub.
+- **The checker:**
+  - **The clones it checks in:** each record's commit and each landing's commit are checked in a clone of their own
+    repository (`check --served-clone owner/name=path`).
+  - **A served landing's history:** checked against that repository's own default and landing branches.
+  - **With no clone of a repository:** the check fails. A commit or a landing is never passed unchecked.
+- **Summon** keeps to the PR's repository: a record naming another repository is left out of the pack, whatever its
+  mission. A v1 record names none, and was written before a hub served other repositories.
+- **A withdrawal** names the repository of the record it withdraws.
+- **Found while building this part:** part 1a's router trusted only GitHub Actions' checks, so in a served
+  repository it would never have seen its own `evidence-sealed` or `route-handoff-block`. The router App's checks
+  are now the trusted ones there, as above.
+- **Not yet:** part 2's workflows pass `SERVED_TOKEN` to the seal, mark and sweep steps, and the served clones to the
+  checker.
+
+Vectors 314 to 319.
+
 Vector 194.
 
 ## 1. Purpose
@@ -3832,3 +3903,13 @@ merges). After 3 failures in a row the stage is recorded as `BLOCKED` for HITL r
 | 307 | A pack whose A2 run was given notes and a lesson and whose A3 run was given notes; a changed memory file; runs given nothing, and notes sealed by digest only | Both carried, replay reproduces each and writes it to `memory/`; the first divergence, at the chains; "given no HITL notes and no lessons", and not replayable (Amendment 070) |
 | 308 | An A2 run given a lesson, with the workflow's `JOB` in the dispatcher's environment | The runtime's environment holds no lesson text (Amendment 070) |
 | 309 | The shipped `memory-baseline.json`; in governance, the landed baseline; a valid lesson checked against it | A `memory-baseline-v1` with no findings; the same classes; given (Amendment 071) |
+| 310 | An agent job, a landing job and a scan job in a served repository and in the hub; each with a malformed repository | Each carries and reads back its repository, "" for the hub; each refused (Amendment 072) |
+| 311 | A plan with a served repository; without `SERVED_TOKEN`; a served repository that cannot be read; one mission id in the hub and a served repository | Both planned, the served one through the router App's token; the hub alone, logged; the hub planned, the other left, logged; neither started, both named (Amendment 072) |
+| 312 | The hub, a served repository and any other as a job's repository; the due check, prepare, publish and the report for a served repository's job; a job naming a repository the hub does not serve | The hub's config; its effective config with the hub's client; refused; each in the served repository with its own checks, lessons and tokens; refused at every step (Amendment 072) |
+| 313 | A served repository's survey for the plan | Its router reads the hub's registry on the hub's branch, the failed runs read are the hub's, and its jobs name it (Amendment 072) |
+| 314 | A record with a repository and without; a v1 record; a v2 record without `repo`, a v1 with it, a malformed repository, an unknown schema | v2, naming it or null; still read; each refused; each schema its own genesis (Amendment 073) |
+| 315 | A v1 chain; a chain with a v1 then a v2 record; a v2 record appended to a v1 chain | Verifies; refused, "a chain is one schema"; refused before it is written (Amendment 073) |
+| 316 | The recorder in the hub's workflow, with and without a named repository; a served repository's router; a served repository's job's prepare | The hub's, the named one's; the served repository's; the served repository's (Amendment 073) |
+| 317 | A sealed landing in a served repository, with and without a way to read it; the mark of a hub's PR and a served repository's, with and without one | Confirmed there, attested as that repository's with the hub as builder; the run refused, unsealed; both marked there, the served one listed and held (Amendment 073) |
+| 318 | The checker over a served landing with a clone of the served repository; without one; with a clone not holding it | Passes; fails, "this check has no clone of it", for the record and the attestation; "GitHub never merged it" (Amendment 073) |
+| 319 | A served repository's evidence hold with GitHub Actions' and with the router App's `evidence-sealed`; a hub config setting `trusted_check_app`; the sweep and the scan's "scanned" there; summon with a record of the same mission in another repository | Held, then merged; refused; the router App's check counts, GitHub Actions' does not; left out of the pack (Amendment 073) |

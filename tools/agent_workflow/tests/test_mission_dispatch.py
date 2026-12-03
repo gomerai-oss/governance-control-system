@@ -571,7 +571,8 @@ class BlockTests(unittest.TestCase):
         self.assertTrue(callable(seen[0]))
         self.assertEqual(seen[1:], [None, None])
         import inspect
-        self.assertIn("live_survey(gh, _log, hold_unreported=True)", inspect.getsource(cli.cmd_plan))
+        self.assertIn("plan_everywhere(", inspect.getsource(cli.cmd_plan))
+        self.assertIn("live_survey(gh, _log, hold_unreported=True,", inspect.getsource(cli.plan_everywhere))
         for command in (cli.cmd_report, cli.cmd_due, cli.cmd_publish, cli.cmd_land):
             self.assertNotIn("hold_unreported", inspect.getsource(command), command.__name__)
 
@@ -2294,6 +2295,7 @@ class KeyCheckTests(unittest.TestCase):
                     def account(self, login):
                         return {"id": 5002, "type": "Bot"}
                 self.gh = GH()
+                self.hub, self.hub_main = self.gh, "main"  # the hub alone: its own client and branch
 
         logs = []
         with mock.patch.dict(os.environ, {"APP_ID": "1000003"}), mock.patch.object(cli, "_log", logs.append):
@@ -2551,7 +2553,9 @@ class NotStartedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, outputs, record, live = self.run_due(tmp, survey=survey_for(AWAIT_A2, head="a" * 40))
             self.assertEqual((code, outputs, record.exists()), (0, {"due": "true"}, False))
-            self.assertEqual(live.call_args.kwargs, {"only": MID})
+            kwargs = live.call_args.kwargs
+            self.assertEqual((kwargs["only"], kwargs["hub"], kwargs["repo"]), (MID, None, ""), "the hub's own mission")
+            self.assertNotIn("hold_unreported", kwargs)
 
     def test_v250_when_the_checks_job_did_not_start_the_agent_does_not_either(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2678,7 +2682,8 @@ class SeatAndKeyTests(unittest.TestCase):
         self.assertEqual((pub["needs"], pub["permissions"], pub["environment"]),
                          ("plan", {"contents": "read"}, "mission-agent-${{ matrix.job.agent }}"))
         mint = [st for st in pub["steps"] if "create-github-app-token@" in str(st.get("uses"))]
-        real = [st for st in publish["steps"] if "create-github-app-token@" in str(st.get("uses"))]
+        real = [st for st in publish["steps"] if "create-github-app-token@" in str(st.get("uses"))
+                and st["with"]["app-id"] == "${{ vars.APP_ID }}"]  # not the reader App's (ROUTER Amendment 031)
         self.assertEqual(len(mint), 1)
         self.assertEqual((mint[0]["uses"], mint[0]["with"]), (real[0]["uses"], real[0]["with"]))
         refs = [st["with"]["ref"] for st in pub["steps"] if "checkout@" in str(st.get("uses"))]

@@ -41,6 +41,7 @@ from typing import Callable, Mapping, Optional, Tuple
 from mission_router.github import GitHub, GitHubError
 from mission_router.gate import classify_or_raise
 from mission_router import landing as landing_mod
+from mission_router import served as served_mod
 from mission_router import substrate
 from mission_router.router import MissionRouter, load_config
 from router_spec002.policy import load_tables, normalize_path
@@ -126,18 +127,55 @@ def failed_runs(gh: GitHub) -> Callable[[str], list]:
     return runs_since
 
 
+# A served repository's token: the reader App's, or the router App's where a job writes (router Amendment 031)
+SERVED_TOKEN_ENV = "SERVED_TOKEN"
+ROOT = Path(__file__).resolve().parents[3]  # the hub's checkout, where a served repository's policy_tables live
+
+
+def _tables(config: dict):
+    """The SPEC-002 tables for a repository's paths: a served repository's own when it names them, else the hub's."""
+    return load_tables(ROOT / config["policy_tables"]) if config.get("policy_tables") else load_tables()
+
+
+def _place(args, repo: str) -> Tuple[str, dict, Optional[GitHub]]:
+    """Where a job's work is (router Amendment 030): ``(repository, its config, the hub's client)``. The hub's own
+    missions (``repo`` "" or the hub) have the hub's config and no separate hub client. A served repository has its
+    effective config, and the hub's client (GITHUB_TOKEN) for what lives in the hub: the identity registry and this
+    workflow's own runs. Any other repository is refused: a job may name only one the hub serves."""
+    config = load_config()
+    if not repo or repo == args.repo:
+        return args.repo, config, None
+    if repo not in served_mod.repos(config):
+        raise DispatchError(f"{repo} is not a repository this hub serves")
+    return repo, served_mod.effective(config, repo), GitHub(_env("GITHUB_TOKEN"), args.repo)
+
+
+def _repo_gh(args, repo: str, token_env: str = "GITHUB_TOKEN") -> Tuple[GitHub, dict, Optional[GitHub]]:
+    """A client for the job's repository: ``token_env`` in the hub, ``SERVED_TOKEN`` (router Amendment 031) in a served
+    repository; with its config and the hub's client (see ``_place``)."""
+    name, config, hub = _place(args, repo)
+    return GitHub(_env(token_env if hub is None else SERVED_TOKEN_ENV), name), config, hub
+
+
 def live_survey(gh: GitHub, log: Callable[[str], None], only: Optional[str] = None,
-                hold_unreported: bool = False) -> Tuple[Survey, MissionRouter]:
+                hold_unreported: bool = False, config: Optional[dict] = None,
+                hub: Optional[GitHub] = None, repo: str = "") -> Tuple[Survey, MissionRouter]:
     """The router's own read-only derivation of every unfinished mission (and the router that made it). With
     ``only``, of that one mission and no stack: what a lane's own check needs, at a fraction of the reads
     (Amendment 050). With ``hold_unreported``, the plan's alone, a lane whose report job failed is held (Amendment
     068): the plan job reads Actions; the report's survey must not hold, or it would take its own lane for one
-    already reported and post nothing."""
-    config = load_config()
-    router = MissionRouter(gh, config, classify_or_raise(load_tables(), normalize_path), dry_run=True, log=log)
+    already reported and post nothing.
+
+    For a served repository (router Amendment 030), ``gh`` works there, ``config`` is its effective config, ``hub``
+    reads the hub's identity registry and this workflow's runs, and ``repo`` names it on every job it plans."""
+    hub_config = load_config()
+    config = config or hub_config
+    router = MissionRouter(gh, config, classify_or_raise(_tables(config), normalize_path), dry_run=True, log=log,
+                           hub=hub, hub_branch=hub_config["default_branch"])
     contexts = router.survey(only)
     hitl = {login.casefold() for login in config["hitl_logins"]}
-    blocked = failure_gate(router, config["bot_login"], hitl, log, failed_runs(gh) if hold_unreported else None)
+    blocked = failure_gate(router, config["bot_login"], hitl, log,
+                           failed_runs(hub or gh) if hold_unreported else None)
     try:
         stacks = router.stacks() if only is None else {}
     except GitHubError as exc:  # no landing this time; missions still run
@@ -154,7 +192,7 @@ def live_survey(gh: GitHub, log: Callable[[str], None], only: Optional[str] = No
         log(f"challenge loops could not be read, so no AR starts this time: {exc}")
         challenges = {}
     return Survey(contexts, router.identities(), gh.branch_head, config["default_branch"], blocked, stacks,
-                  feedback, order, router.now(), challenges, hitl_note_text(router, hitl)), router
+                  feedback, order, router.now(), challenges, hitl_note_text(router, hitl), repo), router
 
 
 def _env(name: str) -> str:
@@ -213,23 +251,61 @@ def cmd_plan(args) -> int:
         _output("scan_count", "0")
         _output("scan_matrix", json.dumps(secscan.scan_matrix([])))
         return 0
-    survey, router = live_survey(gh, _log, hold_unreported=True)
-    jobs, notes = plan(survey, busy)
-    for note in notes:
-        _log(note)
-    for job in jobs:
-        _log(f"due: {job.key}: {job.runtime} as {job.agent} ({job.login}) at {job.base_sha}")
-    landings = plan_landings(survey)
-    for landing in landings:
-        _log(f"due: land stack {landing.stack_id} at {landing.head_sha} as {landing.agent} ({landing.login})")
+    jobs, landings, scans = plan_everywhere(args, gh, busy, runs)
     _output("count", str(len(jobs)))
     _output("matrix", json.dumps(job_matrix(jobs), separators=(",", ":"), sort_keys=True))
     _output("land_count", str(len(landings)))
     _output("land_matrix", json.dumps(land_matrix(landings), separators=(",", ":"), sort_keys=True))
-    scans = plan_scans(gh, router, runs)
     _output("scan_count", str(len(scans)))
     _output("scan_matrix", json.dumps(secscan.scan_matrix(scans), separators=(",", ":"), sort_keys=True))
     return 0
+
+
+def plan_everywhere(args, hub: GitHub, busy: set, runs: list) -> Tuple[list, list, list]:
+    """The jobs, landings and scans due in the hub and in every repository it serves (router Amendment 030).
+
+    Each served repository is surveyed through the reader App's ``SERVED_TOKEN``; one that cannot be read is left
+    for the next plan, and the others still plan. A mission id must be unique across the hub and the repositories
+    it serves: its lanes, its job and artifact names and its evidence are keyed by it. One found in two places
+    starts in neither, and the log names both."""
+    config = load_config()
+    places = [("", None, config, hub)]
+    names = served_mod.repos(config)
+    token = os.environ.get(SERVED_TOKEN_ENV, "")
+    if names and not token:
+        _log(f"::error::{SERVED_TOKEN_ENV} is not set: none of the {len(names)} served repositories is planned")
+        names = ()
+    places += [(name, hub, served_mod.effective(config, name), GitHub(token, name)) for name in names]
+    jobs, landings, scans, where = [], [], [], {}
+    for repo, hub_client, cfg, gh in places:
+        try:
+            survey, router = live_survey(gh, _log, hold_unreported=True, config=cfg, hub=hub_client, repo=repo)
+        except GitHubError as exc:
+            if not repo:
+                raise
+            _log(f"{repo}: not planned this time, GitHub could not be read ({exc}); the next plan tries again")
+            continue
+        for mid in survey.contexts:
+            where.setdefault(mid, []).append(repo or args.repo)
+        due, notes = plan(survey, busy)
+        for note in notes:
+            _log(f"{repo}: {note}" if repo else note)
+        jobs += due
+        landings += plan_landings(survey)
+        scans += plan_scans(gh, router, runs, repo)
+    clash = {mid for mid, found in where.items() if len(found) > 1}
+    for mid in sorted(clash):
+        _log(f"::warning::{mid}: this mission id is in {', '.join(where[mid])}; it must be unique across the "
+             "repositories this hub serves, so it starts in neither (router Amendment 030)")
+    jobs = [job for job in jobs if job.mission_id not in clash]
+    scans = [scan for scan in scans if scan.kind != "mission" or scan.subject not in clash]
+    for job in jobs:
+        _log(f"due: {job.key}{' in ' + job.repo if job.repo else ''}: {job.runtime} as {job.agent} ({job.login}) "
+             f"at {job.base_sha}")
+    for landing in landings:
+        _log(f"due: land stack {landing.stack_id}{' in ' + landing.repo if landing.repo else ''} at "
+             f"{landing.head_sha} as {landing.agent} ({landing.login})")
+    return jobs, landings, scans
 
 
 def _scan_mode(config: dict) -> str:
@@ -240,14 +316,15 @@ def _scan_mode(config: dict) -> str:
         raise DispatchError(str(exc)) from None
 
 
-def plan_scans(gh: GitHub, router: MissionRouter, runs: list) -> list:
+def plan_scans(gh: GitHub, router: MissionRouter, runs: list, repo: str = "") -> list:
     """The security scans due (Amendment 036): none while ``"security_scan"`` is ``"off"``. A target that cannot be
     read is left out this time; the next plan looks again."""
     if _scan_mode(load_config()) == secscan.OFF:
         return []
     try:
-        jobs, notes = secscan.plan_scans(secscan.scan_targets(router), lambda sha: gh.check_runs(sha, secscan.CHECK_NAME),
-                                         secscan.busy_scans(runs))
+        jobs, notes = secscan.plan_scans(secscan.scan_targets(router, repo),
+                                         lambda sha: gh.check_runs(sha, secscan.CHECK_NAME),
+                                         secscan.busy_scans(runs), getattr(router, "check_app", secscan.CHECK_APP))
     except GitHubError as exc:
         _log(f"scan targets could not be read, so no scan starts this time: {exc}")
         return []
@@ -272,15 +349,16 @@ def cmd_scan_prepare(args) -> int:
     job = _scan_job()
     if _scan_mode(load_config()) == secscan.OFF:
         raise DispatchError("security_scan is off")
-    token = _env("GITHUB_TOKEN")
-    pr = GitHub(token, args.repo).get(f"/pulls/{job.pr}") or {}
+    gh, _, hub = _repo_gh(args, job.repo)
+    token = _env("GITHUB_TOKEN" if hub is None else SERVED_TOKEN_ENV)
+    pr = gh.get(f"/pulls/{job.pr}") or {}
     due = pr.get("state") == "open" and (pr.get("head") or {}).get("sha") == job.head_sha
     _output("due", "true" if due else "false")
     if not due:
         _log(f"{job.name}: the PR is closed or its head moved; nothing to scan")
         return 0
     try:
-        base = secscan.prepare_checkout(job, Path(args.root), CLONE_URL.format(repo=args.repo),
+        base = secscan.prepare_checkout(job, Path(args.root), CLONE_URL.format(repo=gh.repo),
                                         git_env(os.environ, token))
     except secscan.ScanError as exc:
         raise DispatchError(str(exc)) from None
@@ -322,7 +400,7 @@ def cmd_scan_report(args) -> int:
     """Set the ``security-scan`` check on the head and post the result through the quarantine. No result (the scan
     job failed before writing one) is a failure, never green."""
     job = _scan_job()
-    gh = GitHub(_env("GITHUB_TOKEN"), args.repo)
+    gh, _, _ = _repo_gh(args, job.repo)
     pr = gh.get(f"/pulls/{job.pr}") or {}
     if pr.get("state") != "open" or (pr.get("head") or {}).get("sha") != job.head_sha:
         _log(f"{job.name}: the PR is closed or its head moved; no check is set")
@@ -359,7 +437,8 @@ def cmd_due(args) -> int:
         _output("due", "false")
         return 0
     try:
-        survey, _ = live_survey(GitHub(_env("GITHUB_TOKEN"), args.repo), _log, only=job.mission_id)
+        gh, config, hub = _repo_gh(args, job.repo)
+        survey, _ = live_survey(gh, _log, only=job.mission_id, config=config, hub=hub, repo=job.repo)
         reason = not_due(job, survey)
     except GitHubError as exc:
         _log(f"{job.key}: not running: GitHub could not be read ({exc}); the next run plans it again")
@@ -524,22 +603,22 @@ def cmd_provenance_fetch(args) -> int:
 
 def cmd_prepare(args) -> int:
     job = _job()
-    config = load_config()
+    repo, config, hub = _place(args, job.repo)  # a served repository: its own checks, lessons and branch
     _quarantine_mode(config)
-    token = _env("GITHUB_TOKEN")
+    token = _env("GITHUB_TOKEN" if hub is None else SERVED_TOKEN_ENV)
     binding_mode = _binding_mode(config)
     verify = None
     if binding_mode == binding.ENFORCE:
         try:
-            verify = _landing_verifier(config, args.repo, token)
+            verify = _landing_verifier(config, repo, token)
         except (OSError, ValueError) as exc:
             _log(f"::warning::provenance: no direct check of GitHub's record ({exc})")
-    prepare(job, Path(args.root), CLONE_URL.format(repo=args.repo), token, os.environ, _home(args),
+    prepare(job, Path(args.root), CLONE_URL.format(repo=repo), token, os.environ, _home(args),
             config["default_branch"], Path(args.checks_report) if args.checks_report else None,
             binding_mode=binding_mode, permissions_mode=_permissions_mode(config),
             supply_mode=_supply_mode(config), verify=verify, log=_log,
             provenance_dir=Path(args.provenance) if args.provenance else None, app_mode=_app_mode(config),
-            landing_checks=_landing_checks(config), lessons=_lessons_source(config, args.repo, token, job),
+            landing_checks=_landing_checks(config), lessons=_lessons_source(config, repo, token, job),
             lessons_out=Path(args.lessons_out) if getattr(args, "lessons_out", "") else None)
     _log(f"{job.key}: checkout ready at {job.base_sha}")
     return 0
@@ -571,22 +650,23 @@ def _lessons_source(config: dict, repo: str, token: str, job: Job):
     return issue, baseline, lambda: gh.paginate(f"/issues/{issue}/comments", limit=lessons_mod.MAX_COMMENTS), hitl
 
 
-def report_lessons(repo: str, path: str) -> None:
+def report_lessons(repo: str, path: str, config: Optional[dict] = None, token_env: str = "GITHUB_TOKEN") -> None:
     """Amendment 069: name on the lessons issue each refusal the prepare step recorded and the issue does not name
-    yet. A failure here is a warning, never the report's: a failed report job holds its lane (Amendment 068)."""
+    yet. A failure here is a warning, never the report's: a failed report job holds its lane (Amendment 068).
+    ``config`` is a served repository's effective config, whose lessons issue is its own (router Amendment 030)."""
     if not path:
         return
     p = Path(path)
     if p.is_symlink() or not p.is_file():
         return
     try:
-        config = load_config()
+        config = config or load_config()
         found = _lessons_config(config)
         rec = json.loads(p.read_text(encoding="utf-8"))
         if found is None or not isinstance(rec, dict) or not rec.get("refused"):
             return
         issue = found[0]
-        gh = _guarded(config, _env("GITHUB_TOKEN"), repo)
+        gh = _guarded(config, _env(token_env), repo)
         comments = list(gh.paginate(f"/issues/{issue}/comments", limit=lessons_mod.MAX_COMMENTS))
         text = lessons_mod.refusal_comment(rec, lessons_mod.posted_keys(comments, config["bot_login"]),
                                            quarantine.inline)
@@ -698,8 +778,9 @@ def cmd_collect(args) -> int:
 
 def check_key(router: MissionRouter, agent: str, login: str) -> None:
     """The App key this job holds must be the registered App's (Amendment 013, §3i item 1). Raises under
-    ``"enforce"``, so nothing is pushed; logs under ``"observe"``."""
-    registry = router.gh.file_at(router.registry_path, router.main)
+    ``"enforce"``, so nothing is pushed; logs under ``"observe"``. The registry is the hub's: a served repository
+    holds none (MISSION-ROUTER-001 Amendment 030), so it is read where the router reads it."""
+    registry = router.hub.file_at(router.registry_path, router.hub_main)
     try:
         account = router.gh.account(login)
     except GitHubError as exc:
@@ -714,18 +795,20 @@ def check_key(router: MissionRouter, agent: str, login: str) -> None:
 
 
 def cmd_publish(args) -> int:
+    """READ_TOKEN and AGENT_TOKEN are minted for the job's repository; for a served one, GITHUB_TOKEN reads the hub's
+    registry (router Amendment 030)."""
     job = _job()
-    read = GitHub(_env("READ_TOKEN"), args.repo)
-    agent = GitHub(_env("AGENT_TOKEN"), args.repo)
-    config = load_config()
+    repo, config, hub = _place(args, job.repo)
+    read = GitHub(_env("READ_TOKEN"), repo)
+    agent = GitHub(_env("AGENT_TOKEN"), repo)
     mode = _quarantine_mode(config)
     try:
-        declared = substrate.declaration(config)
+        declared = substrate.declaration(load_config())  # the runner's declaration is the hub's
     except substrate.SubstrateError as exc:
         raise DispatchError(str(exc)) from None
-    survey, router = live_survey(read, _log)
+    survey, router = live_survey(read, _log, config=config, hub=hub, repo=job.repo)
     check_key(router, job.agent, f"{_env('AGENT_SLUG')}[bot]")
-    result = publish(job, survey, Path(args.artifact), Path(args.root), CLONE_URL.format(repo=args.repo),
+    result = publish(job, survey, Path(args.artifact), Path(args.root), CLONE_URL.format(repo=repo),
                      _env("READ_TOKEN"), _env("AGENT_TOKEN"), f"{_env('AGENT_SLUG')}[bot]", os.environ,
                      agent.create_pull, os.environ.get("RUN_URL", ""),
                      checks_dir=Path(args.checks) if args.checks else None, quarantine_mode=mode, log=_log,
@@ -743,8 +826,9 @@ def cmd_land(args) -> int:
         job = LandJob.from_dict(json.loads(_env("LAND_JOB")))
     except ValueError:
         raise DispatchError("LAND_JOB is not JSON") from None
-    agent = GitHub(_env("AGENT_TOKEN"), args.repo)
-    survey, router = live_survey(GitHub(_env("READ_TOKEN"), args.repo), _log)
+    repo, config, hub = _place(args, job.repo)
+    agent = GitHub(_env("AGENT_TOKEN"), repo)
+    survey, router = live_survey(GitHub(_env("READ_TOKEN"), repo), _log, config=config, hub=hub, repo=job.repo)
     check_key(router, job.agent, f"{_env('AGENT_SLUG')}[bot]")
     result = land(job, survey, f"{_env('AGENT_SLUG')}[bot]", agent.create_pull, os.environ.get("RUN_URL", ""))
     if result["status"] == "skipped":
@@ -806,9 +890,10 @@ def cmd_report(args) -> int:
     if not_started:  # the lane's own check could not read GitHub: no agent ran, so no failure is recorded
         _log(f"{job.key}: not started ({not_started}); nothing recorded, the next run plans it again")
         return 0
-    gh = GitHub(_env("GITHUB_TOKEN"), args.repo)
-    report_lessons(args.repo, getattr(args, "lessons", "") or "")
-    survey, router = live_survey(gh, _log, only=job.mission_id)
+    gh, config, hub = _repo_gh(args, job.repo)  # a served repository: the router App, its issues and lessons
+    report_lessons(gh.repo, getattr(args, "lessons", "") or "", config if hub is not None else None,
+                   SERVED_TOKEN_ENV if hub is not None else "GITHUB_TOKEN")
+    survey, router = live_survey(gh, _log, only=job.mission_id, config=config, hub=hub, repo=job.repo)
     post_drafts(gh, router, job, getattr(args, "drafts", "") or "")
     reason = outcome(job, survey, gh.pulls_from)
     if reason is None:
@@ -1105,7 +1190,8 @@ def record_scan(recorder, step: str, result: str, reason: str) -> None:
     recorder.record(actor=DISPATCH_ACTOR, account_id=None, action=SCAN_ACTIONS[step], result=result,
                     reason=reason or f"{secscan.CHECK_NAME}: {_NOTE.get('conclusion', result)}", outputs=outputs,
                     mission=job.subject if job.kind == "mission" else None, pr=job.pr, commit=job.head_sha,
-                    authority_kind="spec_rule", authority_ref=f"SECURITY-SCAN-SPEC-001 §3, {job.kind} {job.subject}")
+                    authority_kind="spec_rule", authority_ref=f"SECURITY-SCAN-SPEC-001 §3, {job.kind} {job.subject}",
+                    **({"repo": job.repo} if job.repo else {}))
 
 
 def _record_checks(recorder, step: str, path: Path, base: Mapping[str, object]) -> None:
@@ -1195,6 +1281,8 @@ def record_step(recorder, args, result: str, reason: str) -> None:
         return
     base = dict(mission=job.mission_id, round_n=job.round, commit=job.build_sha or job.base_sha,
                 authority_kind="plan", authority_ref=f"{job.mission_id} {job.role} round {job.round}")
+    if job.repo:  # a served repository's job: its records name it, not the hub (Amendment 073)
+        base["repo"] = job.repo
     root = Path(getattr(args, "root", "") or ".")
     if step in ("checks", "baseline"):
         _record_checks(recorder, step, Path(args.out) / (CHECKS_JSON if step == "checks" else BASELINE_JSON), base)

@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -43,6 +44,34 @@ from evidence import EvidenceError
 from evidence import chain as chain_mod
 from evidence import seal as seal_mod
 from evidence import verify
+
+
+def _served_clones(config: dict, pairs) -> dict:
+    """``--served-clone owner/name=path`` for the checker: each repository the hub serves, with its clone and its
+    landing branches (its default branch and the landing branches it names; Amendment 073)."""
+    from mission_router import served as served_mod
+    out = {}
+    for pair in pairs or []:
+        repo, _, path = str(pair).partition("=")
+        if repo not in served_mod.repos(config) or not path:
+            raise EvidenceError(f"--served-clone {pair}: not a repository this hub serves, as owner/name=path")
+        entry = served_mod.effective(config, repo)
+        out[repo] = (Path(path), [entry["default_branch"], *(entry.get("landing_branches") or [])])
+    return out
+
+
+def _served_requests() -> list:
+    """For the sweep: each repository the hub serves, read through SERVED_TOKEN (the reader App), with the router App
+    as the App whose ``evidence-sealed`` counts there (Amendment 073). None without SERVED_TOKEN."""
+    from mission_router import served as served_mod
+    from mission_router.github import GitHub
+    from mission_router.router import load_config
+    token = os.environ.get("SERVED_TOKEN", "")
+    config = load_config()
+    if not token:
+        return []
+    return [(GitHub(token, repo).request, served_mod.effective(config, repo)["trusted_check_app"])
+            for repo in served_mod.repos(config)]
 
 
 def main(argv=None) -> int:
@@ -78,6 +107,8 @@ def main(argv=None) -> int:
     c = sub.add_parser("check", help="the checker: verify the whole store and record the result (item 7)")
     c.add_argument("--store", required=True)
     c.add_argument("--git", help="this repository's clone, with full history")
+    c.add_argument("--served-clone", action="append", default=[], metavar="OWNER/NAME=PATH",
+                   help="a clone of a repository the hub serves, with full history (Amendment 073)")
     c.add_argument("--out", required=True)
     r = sub.add_parser("report", help="the checker's evidence-verified check and, on a failure, the HITL issue")
     r.add_argument("--repo", required=True)
@@ -180,7 +211,9 @@ def _other(args) -> int:
                 worm_error = str(exc)
             result = checker.check(Path(args.store), seal_mod.load_keys(), Path(args.git) if args.git else None,
                                    producer.Recorder.from_env(os.environ), bucket,
-                                   declared["retention_years"] if declared else 0, worm_error, _targets(config))
+                                   declared["retention_years"] if declared else 0, worm_error, _targets(config),
+                                   own=os.environ.get("GITHUB_REPOSITORY", ""),
+                                   clones=_served_clones(config, args.served_clone))
             sealer.write_json(args.out, result)
             print("verified" if result["ok"] else f"REFUSED: {result['failures'][0]}")
             return 0  # the report job turns a refusal into a failed check and an issue
@@ -210,7 +243,9 @@ def _other(args) -> int:
         if args.command == "summon":
             from evidence import producer, summon
             from mission_router.github import GitHub, GitHubError
-            gh = GitHub(os.environ["GITHUB_TOKEN"], args.repo)
+            # A PR of a repository the hub serves is read through the reader App's token (MISSION-ROUTER-001 Amendment 031)
+            served = args.repo != os.environ.get("GITHUB_REPOSITORY", args.repo) and os.environ.get("SERVED_TOKEN")
+            gh = GitHub(os.environ["SERVED_TOKEN"] if served else os.environ["GITHUB_TOKEN"], args.repo)
 
             def pulls(n):
                 try:
@@ -236,7 +271,7 @@ def _other(args) -> int:
             except ValueError:
                 account = None
             recorder.record(actor=actor or "evidence-pack", account_id=account, action="evidence.summon",
-                            result="done", reason=line, mission=manifest["mission"], pr=args.pr,
+                            result="done", reason=line, mission=manifest["mission"], pr=args.pr, repo=args.repo,
                             outputs={"manifest": producer.file_digest(Path(args.out) / "manifest.json")},
                             authority_kind="spec_rule", authority_ref="MISSION-DISPATCH-001 Amendment 061")
             print(line)
@@ -273,8 +308,10 @@ def _other(args) -> int:
             bucket = worm_mod.from_config(load_config())  # the WORM copy, when declared (item 3)
             repository = os.environ.get("GITHUB_REPOSITORY", "")
             merged = sealer.github_merged(GitHub(os.environ["GITHUB_TOKEN"], repository).request) if repository else None
+            served = os.environ.get("SERVED_TOKEN", "")  # the reader App: a served repository's landings (073)
+            merged_in = (lambda repo: sealer.github_merged(GitHub(served, repo).request)) if served else None
             result = sealer.seal_runs(Path(args.chains), seed, seal_mod.load_keys(), store, chain_mod.now(), bucket,
-                                      repository, resume=args.resume, merged=merged)
+                                      repository, resume=args.resume, merged=merged, merged_in=merged_in)
             sealer.write_json(args.out, result)
             for run in result["sealed"]:
                 print(f"sealed: {run}")
@@ -292,7 +329,7 @@ def _other(args) -> int:
             found = sweep.unsealed_runs(GitHub(os.environ["GITHUB_TOKEN"], args.repo).request,
                                         GitHub(os.environ["STORE_TOKEN"], args.store_repo).request,
                                         datetime.datetime.now(datetime.timezone.utc), args.deep,
-                                        lost if args.deep else None)
+                                        lost if args.deep else None, _served_requests())
             for run in found:
                 print(f"{run['id']} {run['attempt']}")  # one ended run per line, for the download step
             if args.lost:
@@ -310,9 +347,14 @@ def _other(args) -> int:
             return 0
         if args.command == "mark":
             result = json.loads(Path(args.result).read_text(encoding="utf-8"))
-            marked = sealer.mark(result, GitHub(os.environ["GITHUB_TOKEN"], args.repo), args.store_repo)
+            served = os.environ.get("SERVED_TOKEN", "")
+            skipped: list = []
+            marked = sealer.mark(result, GitHub(os.environ["GITHUB_TOKEN"], args.repo), args.store_repo,
+                                 (lambda repo: GitHub(served, repo)) if served else None, skipped)
             print(f"marked: {', '.join(f'#{n}' for n in marked) or 'none'}")
-            return 0
+            for name in skipped:
+                print(f"NOT MARKED: {name}: no SERVED_TOKEN to reach its repository; the PR stays held")
+            return 1 if skipped else 0
     except (EvidenceError, KeyError, OSError, ValueError) as exc:
         print(f"evidence {args.command}: {str(exc)[:500]}", file=sys.stderr)
         return 1

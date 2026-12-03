@@ -755,7 +755,7 @@ class FakeGitHub:
     def _raw(self, n):
         p = self.prs[n]
         head_sha = self.branches.get(p["head_ref"]) if p["state"] == "open" else p.get("head_sha_at_close")
-        return {"number": n, "head": {"ref": p["head_ref"], "sha": head_sha, "repo": {"full_name": REPO}},
+        return {"number": n, "head": {"ref": p["head_ref"], "sha": head_sha, "repo": {"full_name": self.repo}},
                 "base": {"ref": p["base_ref"]}, "user": who(p["user"], p["user_type"]), "draft": p["draft"],
                 "state": p["state"], "merged_at": p["merged_at"], "merged_by": who(p["merged_by"]) if p["merged_by"] else None,
                 "merge_commit_sha": p["merge_commit_sha"]}
@@ -816,7 +816,7 @@ class FakeGitHub:
             for n, p in self.prs.items():
                 if p["state"] != "closed" or ("base" in params and p["base_ref"] != params["base"]):
                     continue
-                if "head" in params and params["head"] != f"{REPO.split('/')[0]}:{p['head_ref']}":
+                if "head" in params and params["head"] != f"{self.repo.split('/')[0]}:{p['head_ref']}":
                     continue
                 raw = self._raw(n)
                 raw.pop("merged_by")

@@ -18,9 +18,16 @@
         "perform": {"actions": "read", "contents": "read", "issues": "write", "pull-requests": "read", "checks": "read"}
       },
       "app_tokens": {
-        "publisher": [{"contents": "write", "pull-requests": "write"}],
-        "publish": [{"contents": "write", "pull-requests": "write"}],
-        "land": [{"contents": "write", "pull-requests": "write"}]
+        "plan": [{"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.served.outputs.names }}"}],
+        "publisher": [{"contents": "write", "pull-requests": "write", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "checks": [{"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "baseline": [{"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "agent": [{"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "publish": [{"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.target.outputs.name }}"}, {"contents": "write", "pull-requests": "write", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "report": [{"contents": "read", "issues": "write", "pull-requests": "write", "checks": "read", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "land": [{"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.target.outputs.name }}"}, {"contents": "write", "pull-requests": "write", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "secscan": [{"contents": "read", "issues": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.target.outputs.name }}"}],
+        "secscan-report": [{"contents": "read", "pull-requests": "write", "checks": "write", "(repositories)": "${{ steps.target.outputs.name }}"}]
       }
     },
     "mission-router.yml": {
@@ -28,14 +35,18 @@
       "jobs": {
         "sweep": {"contents": "write", "pull-requests": "write", "issues": "write", "checks": "write", "actions": "write"}
       },
-      "app_tokens": {}
+      "app_tokens": {
+        "sweep": [{"contents": "write", "pull-requests": "write", "issues": "write", "checks": "write", "(repositories)": "${{ steps.served.outputs.names }}"}]
+      }
     },
     "mission-clock.yml": {
       "top level": {},
       "jobs": {
         "sweep": {"contents": "write", "pull-requests": "write", "issues": "write", "checks": "write", "actions": "write"}
       },
-      "app_tokens": {}
+      "app_tokens": {
+        "sweep": [{"contents": "write", "pull-requests": "write", "issues": "write", "checks": "write", "(repositories)": "${{ steps.served.outputs.names }}"}]
+      }
     },
     "credentials-check.yml": {
       "top level": {"contents": "read"},
@@ -49,7 +60,9 @@
         "mark": {"contents": "read", "checks": "write", "pull-requests": "read"}
       },
       "app_tokens": {
-        "seal": [{"contents": "write", "(repositories)": "${{ steps.store.outputs.name }}"}]
+        "seal": [{"contents": "write", "(repositories)": "${{ steps.store.outputs.name }}"},
+                 {"contents": "read", "pull-requests": "read", "checks": "read", "(repositories)": "${{ steps.served.outputs.names }}"}],
+        "mark": [{"pull-requests": "read", "checks": "write", "(repositories)": "${{ steps.served.outputs.names }}"}]
       }
     },
     "evidence-pack.yml": {
@@ -58,7 +71,8 @@
         "pack": {"contents": "read", "pull-requests": "read"}
       },
       "app_tokens": {
-        "pack": [{"contents": "read", "(repositories)": "${{ steps.store.outputs.name }}"}]
+        "pack": [{"contents": "read", "(repositories)": "${{ steps.store.outputs.name }}"},
+                 {"contents": "read", "pull-requests": "read", "(repositories)": "${{ steps.target.outputs.name }}"}]
       }
     },
     "evidence-verify.yml": {
@@ -69,7 +83,8 @@
         "report": {"contents": "read", "checks": "write", "issues": "write"}
       },
       "app_tokens": {
-        "verify": [{"contents": "read", "(repositories)": "${{ steps.store.outputs.name }}"}],
+        "verify": [{"contents": "read", "(repositories)": "${{ steps.store.outputs.name }}"},
+                   {"contents": "read", "pull-requests": "read", "(repositories)": "${{ steps.served.outputs.names }}"}],
         "withdraw": [{"contents": "read", "(repositories)": "${{ steps.store.outputs.name }}"}]
       }
     }

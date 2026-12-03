@@ -173,7 +173,8 @@ class TickTests(unittest.TestCase):
         from mission_router import __main__ as cli
         fake = mock.MagicMock()
         fake.sweep.return_value = {}
-        with mock.patch.object(cli, "MissionRouter", return_value=fake), mock.patch.object(cli, "load_config"), \
+        with mock.patch.object(cli, "MissionRouter", return_value=fake), \
+                mock.patch.object(cli, "load_config", return_value={"default_branch": "main"}), \
                 mock.patch.object(cli, "GitHub"), \
                 mock.patch.object(cli, "classify_or_raise"), mock.patch.object(cli, "load_tables"), \
                 mock.patch.object(clock, "tick", side_effect=clock.ClockError("x")) as tick:

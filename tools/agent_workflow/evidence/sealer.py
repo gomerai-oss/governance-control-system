@@ -15,7 +15,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from epap import ed25519
 from epap.signing import dump
@@ -97,7 +97,8 @@ def github_merged(request: Callable) -> Callable[[int, str], bool]:
 
 def seal_runs(chains: Path, seed: bytes, keys: Mapping[str, str], store: "store_mod.Store", time: str,
               worm=None, repository: str = "", resume: bool = False,
-              merged: Optional[Callable[[int, str], bool]] = None) -> dict:
+              merged: Optional[Callable[[int, str], bool]] = None,
+              merged_in: Optional[Callable[[str], Callable[[int, str], bool]]] = None) -> dict:
     """``{"sealed": [run], "refused": [{run, reason}], "prs": [{pr, run}], "packs": [name], "not_landed":
     [{landing, reason}]}``. With ``worm`` (a declared WORM bucket), each run's records and seal are also copied there,
     before the store's seal is written. A chain the store or the bucket refuses is refused like a chain that does not
@@ -110,7 +111,11 @@ def seal_runs(chains: Path, seed: bytes, keys: Mapping[str, str], store: "store_
     is not, nor one whose PR GitHub does not show merged at its commit (``merged``, required with ``repository``).
     Each is listed in ``not_landed``. The attestation is written before its run's seal: an attestation the store or
     the bucket refuses, or a PR GitHub would not show, refuses the run, which stays unsealed, so the next sweep
-    names it again and attests it then. Before, the run was sealed first, and a refused attestation was never made."""
+    names it again and attests it then. Before, the run was sealed first, and a refused attestation was never made.
+
+    A landing in a repository the hub serves (its record names it, MISSION-DISPATCH-001 Amendment 073) is confirmed
+    there through ``merged_in(repo)`` and attested as that repository's; with no ``merged_in``, its run is refused
+    and stays unsealed, so the next sweep tries again."""
     kid = seal_mod.keyid(ed25519.public_key(seed))
     if kid not in keys:
         raise EvidenceError("the seal key is not a pinned evidence key (evidence/key.json); nothing was sealed")
@@ -158,7 +163,12 @@ def seal_runs(chains: Path, seed: bytes, keys: Mapping[str, str], store: "store_
                               for r in pack_mod.refused_landings(records)]
                 landed = []
                 for landing in pack_mod.landings(records):
-                    if merged(landing["subject"]["pr"], landing["subject"]["commit"]):
+                    where = pack_mod.repository_of(landing, repository)
+                    check = merged if where == repository else (merged_in(where) if merged_in else None)
+                    if check is None:
+                        raise EvidenceError(f"{landing['id']} landed in {where}, and this seal job cannot read it "
+                                            "to confirm the landing")
+                    if check(landing["subject"]["pr"], landing["subject"]["commit"]):
                         landed.append(landing)
                     else:
                         not_landed.append({"landing": landing["id"], "reason":
@@ -195,7 +205,7 @@ def _attest(store: "store_mod.Store", worm, landing: Mapping, everything: List[d
     name = pack_mod.name_for(landing)
     data = store.read(name)
     if data is None:
-        data = pack_mod.sign(pack_mod.statement(landing, everything, repository), seed)
+        data = pack_mod.sign(pack_mod.statement(landing, everything, repository, hub=repository), seed)
         store.add(name, data, f"Landing provenance for {landing['subject']['mission']} ({landing['id']})")
     if worm is not None:
         worm.put(name, data)
@@ -203,8 +213,11 @@ def _attest(store: "store_mod.Store", worm, landing: Mapping, everything: List[d
 
 
 def _published(records: List[dict], run: str) -> List[dict]:
-    return [{"pr": rec["subject"]["pr"], "run": run} for rec in records
-            if rec["action"] == "dispatch.publish" and rec["result"] == "done" and rec["subject"]["pr"]]
+    """The PRs a run published; a PR in a repository the hub serves names it (Amendment 073)."""
+    return [{"pr": rec["subject"]["pr"], "run": run, **({"repo": rec["subject"]["repo"]} if rec["subject"].get("repo")
+                                                         else {})}
+            for rec in records if rec["action"] == "dispatch.publish" and rec["result"] == "done"
+            and rec["subject"]["pr"]]
 
 
 def backfill(request, bucket) -> Dict[str, int]:
@@ -242,20 +255,30 @@ def to_mark(result: Mapping) -> List[dict]:
         run = _run_of(str(entry.get("run", "")))
         chains = [c for c in sealed if c.startswith(run)]
         if run not in refused and chains:
-            out.append({"pr": int(entry["pr"]), "run": entry["run"], "chains": chains})
+            out.append({"pr": int(entry["pr"]), "run": entry["run"], "chains": chains,
+                        **({"repo": entry["repo"]} if entry.get("repo") else {})})
     return out
 
 
-def mark(result: Mapping, gh, store_repo: str) -> List[int]:
-    """Set ``evidence-sealed`` on the head of each PR ``to_mark`` names. Returns the PRs marked."""
+def mark(result: Mapping, gh, store_repo: str, gh_for: Optional[Callable[[str], Any]] = None,
+         skipped: Optional[List[str]] = None) -> List[int]:
+    """Set ``evidence-sealed`` on the head of each PR ``to_mark`` names. Returns the PRs marked. A PR in a repository
+    the hub serves is marked there through ``gh_for(repo)``, the router App's client, whose check the router there
+    trusts (MISSION-DISPATCH-001 Amendment 073); one it cannot reach is added to ``skipped`` and left held."""
     marked = []
     for entry in to_mark(result):
-        pr = gh.request("GET", f"/pulls/{entry['pr']}")
+        where = entry.get("repo")
+        client = gh if not where or where == getattr(gh, "repo", None) else (gh_for(where) if gh_for else None)
+        if client is None:
+            if skipped is not None:
+                skipped.append(f"{where}#{entry['pr']}")
+            continue
+        pr = client.request("GET", f"/pulls/{entry['pr']}")
         sha = (pr.get("head") or {}).get("sha")
         if not sha:
             continue
         runs = "\n".join(f"- `{r}`" for r in entry["chains"])
-        gh.create_check_run(CHECK_NAME, sha, "completed", "success", "Evidence sealed and stored",
+        client.create_check_run(CHECK_NAME, sha, "completed", "success", "Evidence sealed and stored",
                             f"Every chain of the run that published this PR is sealed and stored in `{store_repo}`:"
                             f"\n\n{runs}")
         marked.append(entry["pr"])

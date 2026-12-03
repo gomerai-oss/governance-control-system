@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import datetime
 import re
-from typing import Callable, Dict, List, Set, Tuple
+from typing import Callable, Dict, List, Sequence, Set, Tuple
 
 from evidence import EvidenceError
 from evidence import seal as seal_mod
@@ -112,12 +112,13 @@ def _evidence_counts(request: Callable, since: str, expired: Dict[int, int] = No
         page += 1
 
 
-def _unmarked(request: Callable, published: Dict[str, Tuple[str, int]]) -> List[int]:
+def _unmarked(request: Callable, published: Dict[str, Tuple[str, int]], trusted: str = "github-actions") -> List[int]:
     """The runs that published an open stage PR whose head has no ``evidence-sealed`` from this repository's
     workflows (Amendment 049). Their chains may all be sealed: a sweep that sealed them and then stopped, or whose
     mark job failed, never marked the PR, and no later sweep read the run again. A publish chain older than the PR
     is an earlier attempt at the same stage, not this PR's run. One call lists the open PRs, and one call per open
-    stage PR the sweep has a publishing run for reads its head's checks."""
+    stage PR the sweep has a publishing run for reads its head's checks. ``trusted`` is the App whose check counts:
+    GitHub Actions in the hub, the router App in a repository the hub serves (MISSION-DISPATCH-001 Amendment 073)."""
     if not published:
         return []
     runs = []
@@ -128,7 +129,7 @@ def _unmarked(request: Callable, published: Dict[str, Tuple[str, int]]) -> List[
             continue
         sha = head["sha"]
         checks = request("GET", f"/commits/{sha}/check-runs?check_name={sealer_mod.CHECK_NAME}&per_page=100")
-        if not any((c.get("app") or {}).get("slug") == "github-actions" and c.get("conclusion") == "success"
+        if not any((c.get("app") or {}).get("slug") == trusted and c.get("conclusion") == "success"
                    for c in (checks or {}).get("check_runs") or []):
             runs.append(run)
     return runs
@@ -140,12 +141,14 @@ def _workflow_file(run: dict) -> str:
 
 
 def unsealed_runs(request: Callable, store_request: Callable, now: datetime.datetime, deep: bool = False,
-                  lost: List[Dict[str, int]] = None) -> List[Dict[str, int]]:
+                  lost: List[Dict[str, int]] = None,
+                  served: Sequence[Tuple[Callable, str]] = ()) -> List[Dict[str, int]]:
     """``[{"id", "attempt"}]``: each ended run of a sealed workflow, with a chain artifact from the lookback, that
     holds more chain artifacts than the store holds seals for, oldest first and at most ``MAX_RUNS``. ``deep`` (the
     daily deep sweep, Amendment 057) looks back ``DEEP_LOOKBACK_DAYS``, beyond the time GitHub keeps a chain artifact,
     and adds to ``lost`` each run of a sealed workflow whose chain artifact expired before the store held its seal.
-    ``request`` reads this repository (Actions read); ``store_request`` the store."""
+    ``request`` reads this repository (Actions read); ``store_request`` the store; ``served`` each repository the hub
+    serves, as its client and the App whose ``evidence-sealed`` counts there, whose open stage PRs are read too."""
     days = DEEP_LOOKBACK_DAYS if deep else LOOKBACK_DAYS
     since = (now - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     sealed = sealed_chains(store_request)
@@ -154,6 +157,8 @@ def unsealed_runs(request: Callable, store_request: Callable, now: datetime.date
     expired: Dict[int, int] = {}
     counts, published = _evidence_counts(request, since, expired if deep else None)
     unmarked = set(_unmarked(request, published))
+    for served_request, trusted in served:  # a served repository's stage PRs are published by this hub's runs
+        unmarked |= set(_unmarked(served_request, published, trusted))
     for run_id, count in sorted(counts.items()):
         if count <= sum(1 for chain in sealed if chain.startswith(f"gh-{run_id}-")) and run_id not in unmarked:
             continue  # every artifact has its seal and nothing is left to mark: no need to read the run

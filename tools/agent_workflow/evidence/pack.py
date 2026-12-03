@@ -26,7 +26,7 @@ import base64
 import json
 import re
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from epap import ed25519
 from epap.signing import is_hex
@@ -102,10 +102,20 @@ def _entry(rec: Mapping) -> dict:
             "time": rec["time"]}
 
 
-def statement(landing: Mapping, mission_records: Iterable[Mapping], repository: str) -> dict:
-    """The in-toto Statement for one landing. ``mission_records`` are the sealed records of its mission."""
+def repository_of(landing: Mapping, default: str) -> str:
+    """The repository a landing was in: its record's (``evidence-record-v2``), else ``default`` (the hub)."""
+    return str(landing["subject"].get("repo") or default)
+
+
+def statement(landing: Mapping, mission_records: Iterable[Mapping], repository: str, hub: str = "") -> dict:
+    """The in-toto Statement for one landing. ``mission_records`` are the sealed records of its mission. The
+    subject is the repository the landing was in, a served one's when its record names it (MISSION-DISPATCH-001
+    Amendment 073); the builder is the hub's seal workflow (``hub``, else ``repository``)."""
     mission = landing["subject"]["mission"]
-    records = sorted((r for r in mission_records if r["subject"]["mission"] == mission),
+    hub = hub or repository
+    repository = repository_of(landing, repository)
+    records = sorted((r for r in mission_records if r["subject"]["mission"] == mission
+                      and r["subject"].get("repo") in (None, repository)),
                      key=lambda r: (r["time"], r["id"]))
     if not any(r["id"] == landing["id"] for r in records):
         records.append(landing)
@@ -127,7 +137,7 @@ def statement(landing: Mapping, mission_records: Iterable[Mapping], repository: 
                                          for c in commits],
             },
             "runDetails": {
-                "builder": {"id": f"https://github.com/{repository}/.github/workflows/evidence-seal.yml"},
+                "builder": {"id": f"https://github.com/{hub}/.github/workflows/evidence-seal.yml"},
                 "metadata": {"invocationId": landing["id"], "finishedOn": landing["time"]},
             },
         },
@@ -186,7 +196,8 @@ def problems(data: bytes, keys: Mapping[str, str], index: Mapping[str, str], nam
 
 
 def store_problems(store: Path, keys: Mapping[str, str], git: Optional[Path] = None,
-                   landing_branches: Iterable[str] = ("main",)) -> List[str]:
+                   landing_branches: Iterable[str] = ("main",), own: str = "",
+                   clones: Optional[Mapping[str, Tuple[Path, Iterable[str]]]] = None) -> List[str]:
     """Every attestation in a clone of the store, against every record the store holds and GitHub's own record
     (the checker; Amendment 056). Besides its signature, form, citations and subject (``problems``), an attestation
     that is not withdrawn (§3m item 4) must attest a landing:
@@ -194,7 +205,11 @@ def store_problems(store: Path, keys: Mapping[str, str], git: Optional[Path] = N
       and commit (``refused_landings``);
     - **merged:** with ``git`` (a clone of this repository, with its landing branches), its commit is in the history
       of one of ``landing_branches``. The router merges with a merge commit, so a landed PR's head stays in it.
-    A withdrawal counts only when it names the landing record by its stored digest."""
+    A withdrawal counts only when it names the landing record by its stored digest.
+
+    A landing in another repository the hub serves (MISSION-DISPATCH-001 Amendment 073) is checked in ``clones``
+    (repository -> its clone and landing branches); with none for it, the check fails: a landing is never passed
+    unchecked. ``own`` names the repository ``git`` is a clone of."""
     from evidence import chain as chain_mod
     base = Path(store)
     index: Dict[str, str] = {}
@@ -227,14 +242,30 @@ def store_problems(store: Path, keys: Mapping[str, str], git: Optional[Path] = N
             out.append(f"{name}: attests {landing}, a landing GitHub refused ({refused[landing]} records the "
                        "refusal); withdraw it (section 3m item 4)")
         elif git is not None and commit:
-            held = _landed(Path(git), commit, branches)
+            where = _repository_of(data)
+            clone, these = Path(git), branches
+            if own and where and where != own:
+                if not clones or where not in clones:
+                    out.append(f"{name}: attests a landing in {where}, and this check has no clone of it")
+                    continue
+                clone, these = Path(clones[where][0]), list(dict.fromkeys(clones[where][1]))
+            held = _landed(clone, commit, these)
             if held is None:
-                out.append(f"{name}: cannot check its landing: no landing branch ({', '.join(branches)}) is in "
+                out.append(f"{name}: cannot check its landing: no landing branch ({', '.join(these)}) is in "
                            "the clone")
             elif not held:
-                out.append(f"{name}: attests {commit[:12]}, which no landing branch ({', '.join(branches)}) "
+                out.append(f"{name}: attests {commit[:12]}, which no landing branch ({', '.join(these)}) "
                            "holds: GitHub never merged it; withdraw it (section 3m item 4)")
     return out
+
+
+def _repository_of(data: bytes) -> str:
+    """The repository an attestation names (``externalParameters.repository``), or "" when it cannot be read."""
+    try:
+        st = json.loads(base64.b64decode(json.loads(data)["payload"], validate=True))
+        return str(st["predicate"]["buildDefinition"]["externalParameters"]["repository"])
+    except (ValueError, KeyError, TypeError):
+        return ""
 
 
 def _subject_of(data: bytes) -> Optional[str]:

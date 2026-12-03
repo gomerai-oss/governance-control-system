@@ -348,7 +348,8 @@ class WorkflowGrants(unittest.TestCase):
             root = REPO / "packaging" / "workflows"
         g = P.workflow_grants("mission-agent.yml", (root / "mission-agent.yml").read_text(encoding="utf-8"))
         self.assertEqual(g["mission-agent.yml: top level"], {})
-        self.assertEqual(g["mission-agent.yml: job publish, App token 1"]["contents"], "write")
+        self.assertEqual(g["mission-agent.yml: job publish, App token 1"]["contents"], "read")  # the reader App's
+        self.assertEqual(g["mission-agent.yml: job publish, App token 2"]["contents"], "write")  # the agent's
         self.assertEqual(g["mission-agent.yml: job agent"]["contents"], "read")
 
 
@@ -695,12 +696,16 @@ class PermissionsTable(unittest.TestCase):  # vectors 77, 78, 110
                               "          permission-pull-requests: write\n          permission-administration: write\n")
         self.assertEqual(found, ["mission-agent.yml: job publisher, App token 1 asks for administration: write, "
                                  "which its row does not list"])
-        found = self.findings("mission-agent.yml", "          repositories: ${{ steps.repo.outputs.name }}\n", "")
+        # the job's repository, named by its row (MISSION-ROUTER-001 Amendment 031)
+        found = self.findings("mission-agent.yml", "          repositories: ${{ steps.target.outputs.name }}\n", "")
         self.assertEqual(found, ["mission-agent.yml: job publisher, App token 1 must name repositories: "
-                                 "${{ steps.repo.outputs.name }} (this repository only), and names none"])
-        found = self.findings("mission-agent.yml", "${{ steps.repo.outputs.name }}", "a, b")
+                                 "${{ steps.target.outputs.name }} (its row's), and names none"])
+        found = self.findings("mission-agent.yml", "${{ steps.target.outputs.name }}", "a, b")
         self.assertEqual(found, ["mission-agent.yml: job publisher, App token 1 must name repositories: "
-                                 "${{ steps.repo.outputs.name }} (this repository only), not 'a, b'"])
+                                 "${{ steps.target.outputs.name }} (its row's), not 'a, b'"])
+        found = self.findings("mission-agent.yml", "${{ steps.target.outputs.name }}", "${{ steps.served.outputs.names }}")
+        self.assertEqual(found, ["mission-agent.yml: job publisher, App token 1 must name repositories: "
+                                 "${{ steps.target.outputs.name }} (its row's), not '${{ steps.served.outputs.names }}'"])
 
     def test_the_router_s_sweep(self):  # vector 110
         found = self.findings("mission-router.yml", "      actions: write", "      actions: write\n      administration: write")
@@ -728,7 +733,7 @@ class PermissionsTable(unittest.TestCase):  # vectors 77, 78, 110
         end = text.index("      - name:", start + 10)
         step = text[start:end]
         found = self.findings("mission-agent.yml", step, step + step)
-        self.assertEqual(found, ["mission-agent.yml: job publish, App token 2 has no row in the permissions table"])
+        self.assertEqual(found, ["mission-agent.yml: job publish, App token 3 has no row in the permissions table"])
 
     def test_narrowing_is_always_allowed_and_an_uninstalled_workflow_asks_for_nothing(self):
         self.assertEqual(self.findings("mission-agent.yml", "      issues: write\n", "      issues: read\n"), [])

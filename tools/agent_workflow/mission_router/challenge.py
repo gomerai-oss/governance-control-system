@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Callable, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from .model import SHA_RE, MissionInputError, _load_json, _require
 
@@ -39,10 +39,14 @@ RESPONSE_MAX_CHARS = 65536
 _POSITION_RE = re.compile(r"Position:[ \t]*(DEFEND|ACCEPT)[ \t]*")
 _DRAFTED_RE = re.compile(r"Drafted-with:[ \t]*(\S(?:[^\r\n]*\S)?)[ \t]*")
 _POINT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0," + str(POINT_ID_MAX_CHARS - 1) + r"}")
-# A3's line on one open AR point, in its verdict's summary (Amendment 024 of MISSION-DISPATCH-001).
+# A3's line on one open AR point, in its verdict's summary (Amendment 024 of MISSION-DISPATCH-001). A3 is asked for
+# one line each, but an answer is read wherever it stands: inline, it runs to the next answer or the line's end
+# (MISSION-ROUTER-001 Amendment 029; M-METHOD-005's A3 wrote all three in one paragraph).
 AR_STATUSES = ("handled", "still present", "out of reach")
-AR_LINE_RE = re.compile(r"(?m)^[ \t]*(AR [A-Za-z0-9][A-Za-z0-9._-]{0," + str(POINT_ID_MAX_CHARS - 1)
-                        + r"}: (?:" + "|".join(AR_STATUSES) + r")\b[^\r\n]*)$")
+_AR_ANSWER = (r"(?<![A-Za-z0-9])AR (?P<id>[A-Za-z0-9][A-Za-z0-9._-]{0," + str(POINT_ID_MAX_CHARS - 1) + r"}): (?:"
+              + "|".join(AR_STATUSES) + r")\b")
+AR_LINE_RE = re.compile(r"(" + _AR_ANSWER + r"[^\r\n]*?)(?=[ \t]*" + _AR_ANSWER.replace("?P<id>", "?:")
+                        + r"|[ \t]*(?:\r?\n|$))")
 
 
 class ChallengeError(ValueError):
@@ -256,5 +260,14 @@ def open_points(read: Callable[[str], Optional[str]], mission_id: str) -> Option
 
 
 def ar_lines(summary: str) -> Tuple[str, ...]:
-    """A3's ``AR <id>: handled|still present|out of reach ...`` lines in its verdict's summary."""
+    """A3's ``AR <id>: handled|still present|out of reach ...`` answers in its verdict's summary, in order, each on a
+    line of its own or inline (Amendment 029)."""
     return tuple(m.group(1).strip() for m in AR_LINE_RE.finditer(summary or ""))
+
+
+def ar_answers(summary: str) -> Dict[str, str]:
+    """A3's answer for each point id it names (the first, when it names one twice)."""
+    out: Dict[str, str] = {}
+    for m in AR_LINE_RE.finditer(summary or ""):
+        out.setdefault(m.group("id"), m.group(1).strip())
+    return out

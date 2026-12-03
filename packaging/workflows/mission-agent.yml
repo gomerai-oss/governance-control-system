@@ -75,6 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Plans run one at a time, so each sees every lane the others started.
+    environment: mission-served-reader  # the reader App's key: a served repository, read only (Amendment 031)
     concurrency:
       group: mission-agent-plan
       cancel-in-progress: false
@@ -105,10 +106,29 @@ jobs:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
 
+      - name: Name the repositories this hub serves (MISSION-ROUTER-001 Amendments 030 and 031)
+        id: served
+        run: python3 -B -m mission_router.served list
+
+      - name: Mint the reader App's token for them (read only)
+        id: reader
+        if: steps.served.outputs.count != '0'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.served.outputs.owner }}
+          repositories: ${{ steps.served.outputs.names }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
+
       - name: List the jobs due
         id: plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.reader.outputs.token }}
         run: python3 -m mission_dispatch plan --repo "$GITHUB_REPOSITORY"
 
       # MISSION-DISPATCH-001 §3l item 4 (ring 4): policy CI's newest evidence graph from a push to the default branch,
@@ -160,9 +180,11 @@ jobs:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
 
-      - name: Name this repository
-        id: repo
-        run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        env:
+          JOB_REPO: ${{ matrix.job.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
 
       - name: Mint the agent's App token as publish will (this repository, contents + pull requests only)
         id: token
@@ -170,8 +192,8 @@ jobs:
         with:
           app-id: ${{ vars.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.repo.outputs.name }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
           permission-contents: write
           permission-pull-requests: write
 
@@ -198,6 +220,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120  # Amendment 052: the plan's checks and a full suite as a landing check
+    environment: mission-served-reader  # the reader App's key: a served repository, read only (Amendment 031)
     permissions:
       contents: read
       issues: read
@@ -222,6 +245,26 @@ jobs:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
 
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        env:
+          JOB_REPO: ${{ matrix.job.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
+
       - name: Start this job's evidence chain (MISSION-DISPATCH-001 §3m, ring 6; the agent never sees it)
         env:
           LANE: ${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
@@ -242,6 +285,7 @@ jobs:
         if: matrix.job.role == 'A3'  # the plan's checks, and the landing branch's own (Amendment 048)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.reader.outputs.token }}
         run: >-
           python3 -m mission_dispatch due --repo "$GITHUB_REPOSITORY"
           --not-started "$RUNNER_TEMP/not-started/not-started.txt"
@@ -260,6 +304,8 @@ jobs:
         if: steps.due.outputs.due == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          repository: ${{ matrix.job.repo || github.repository }}
+          token: ${{ steps.reader.outputs.token || github.token }}
           ref: ${{ matrix.job.base_sha }}
           path: review
           fetch-depth: 0  # the landing branch's head, for the landing tree (Amendment 048)
@@ -315,6 +361,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    environment: mission-served-reader  # the reader App's key: a served repository, read only (Amendment 031)
     permissions:
       contents: read
     strategy:
@@ -337,6 +384,27 @@ jobs:
         env:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
+
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        if: matrix.job.role == 'A3'  # as the tooling checkout: only A3 has a baseline
+        env:
+          JOB_REPO: ${{ matrix.job.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: matrix.job.role == 'A3' && steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
 
       - name: Start this job's evidence chain (MISSION-DISPATCH-001 §3m, ring 6)
         if: matrix.job.role == 'A3'
@@ -365,6 +433,8 @@ jobs:
         if: steps.due.outputs.due == 'true'
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          repository: ${{ matrix.job.repo || github.repository }}
+          token: ${{ steps.reader.outputs.token || github.token }}
           ref: ${{ steps.due.outputs.head }}
           path: baseline
           fetch-depth: 0  # the landing checks may read history (the evidence graph)
@@ -428,6 +498,26 @@ jobs:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
 
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        env:
+          JOB_REPO: ${{ matrix.job.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
+
       - name: Start this job's evidence chain (MISSION-DISPATCH-001 §3m, ring 6; the agent never sees it)
         env:
           LANE: ${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
@@ -454,6 +544,7 @@ jobs:
         id: due
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.reader.outputs.token }}
         run: >-
           python3 -m mission_dispatch due --repo "$GITHUB_REPOSITORY"
           --not-started "$RUNNER_TEMP/not-started/not-started.txt"
@@ -552,6 +643,7 @@ jobs:
         if: steps.due.outputs.due == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.reader.outputs.token }}
           JOB_ROOT: ${{ steps.blast.outputs.root }}
           RUN_AS: ${{ steps.blast.outputs.run_as }}
           PYTHONPATH: ${{ steps.blast.outputs.pythonpath }}
@@ -707,10 +799,26 @@ jobs:
           name: baseline-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
           path: ${{ runner.temp }}/checks
 
-      - name: Name this repository
-        id: repo
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
         if: steps.fetch.outcome == 'success'
-        run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+        env:
+          JOB_REPO: ${{ matrix.job.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: steps.target.outputs.served == 'true' && steps.fetch.outcome == 'success'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
 
       - name: Mint the agent's App token (this repository, contents + pull requests only)
         id: token
@@ -719,15 +827,16 @@ jobs:
         with:
           app-id: ${{ vars.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.repo.outputs.name }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
           permission-contents: write
           permission-pull-requests: write
 
       - name: Re-check, push the stage branch and open the PR as the agent
         if: steps.fetch.outcome == 'success'
         env:
-          READ_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          READ_TOKEN: ${{ steps.reader.outputs.token || github.token }}
           AGENT_TOKEN: ${{ steps.token.outputs.token }}
           AGENT_SLUG: ${{ steps.token.outputs.app-slug }}
           APP_ID: ${{ vars.APP_ID }}
@@ -760,6 +869,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: mission-router  # the router App's key: a served repository's failure records (Amendment 031)
     permissions:
       contents: read
       issues: write
@@ -783,6 +893,26 @@ jobs:
         env:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
+
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        env:
+          JOB_REPO: ${{ matrix.job.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the router App's token for a served repository (MISSION-ROUTER-001 Amendment 031)
+        id: router_app
+        if: steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.ROUTER_APP_ID }}
+          private-key: ${{ secrets.ROUTER_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
+          permission-checks: read
 
       - name: Start this job's evidence chain (MISSION-DISPATCH-001 §3m, ring 6; the agent never sees it)
         env:
@@ -837,6 +967,7 @@ jobs:
       - name: Post the drafted calls and refused lessons, and record a job that did not end in an open PR
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.router_app.outputs.token }}
         run: >-
           python3 -m mission_dispatch report --repo "$GITHUB_REPOSITORY" --lessons "$RUNNER_TEMP/lessons/lessons.json"
           --refusal "$RUNNER_TEMP/refusal-collect/refusal.txt" --refusal "$RUNNER_TEMP/refusal-publish/refusal.txt"
@@ -883,9 +1014,25 @@ jobs:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
 
-      - name: Name this repository
-        id: repo
-        run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        env:
+          JOB_REPO: ${{ matrix.land.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
 
       - name: Mint the agent's App token (this repository, contents + pull requests only)
         id: token
@@ -893,14 +1040,15 @@ jobs:
         with:
           app-id: ${{ vars.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.repo.outputs.name }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
           permission-contents: write
           permission-pull-requests: write
 
       - name: Re-check the stack and open its landing PR as the agent
         env:
-          READ_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          READ_TOKEN: ${{ steps.reader.outputs.token || github.token }}
           AGENT_TOKEN: ${{ steps.token.outputs.token }}
           AGENT_SLUG: ${{ steps.token.outputs.app-slug }}
           APP_ID: ${{ vars.APP_ID }}
@@ -937,6 +1085,26 @@ jobs:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
 
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        env:
+          JOB_REPO: ${{ matrix.scan.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-issues: read
+          permission-pull-requests: read
+          permission-checks: read
+
       - name: Start this job's evidence chain (MISSION-DISPATCH-001 §3m, ring 6; the scanner never sees it)
         env:
           LANE: ${{ matrix.scan.pr }}-${{ matrix.scan.head_sha }}
@@ -963,6 +1131,7 @@ jobs:
         id: due
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.reader.outputs.token }}
           PYTHONPATH: /opt/mission-tooling/tools/agent_workflow
         run: python3 -m mission_dispatch scan-prepare --repo "$GITHUB_REPOSITORY" --root /srv/mission-job/scan
 
@@ -1023,6 +1192,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.scan_count != '0' && needs.plan.outputs.scan_count != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: mission-router  # the router App's key: a served repository's check and comment (Amendment 031)
     permissions:
       contents: read
       checks: write  # the security-scan check on the PR's head
@@ -1046,6 +1216,25 @@ jobs:
           SUBSTRATE_RUNNER: ${{ runner.environment }}
         run: python3 -B -m mission_router.substrate
 
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        env:
+          JOB_REPO: ${{ matrix.scan.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the router App's token for a served repository (MISSION-ROUTER-001 Amendment 031)
+        id: router_app
+        if: steps.target.outputs.served == 'true'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.ROUTER_APP_ID }}
+          private-key: ${{ secrets.ROUTER_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-checks: write
+
       - name: Start this job's evidence chain (MISSION-DISPATCH-001 §3m)
         env:
           LANE: ${{ matrix.scan.pr }}-${{ matrix.scan.head_sha }}
@@ -1065,6 +1254,7 @@ jobs:
       - name: Set the security-scan check and post the result (quarantined)
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.router_app.outputs.token }}
         run: python3 -m mission_dispatch scan-report --repo "$GITHUB_REPOSITORY" --result "$RUNNER_TEMP/scan-result"
 
       - name: Keep this job's evidence chain (MISSION-DISPATCH-001 §3m)

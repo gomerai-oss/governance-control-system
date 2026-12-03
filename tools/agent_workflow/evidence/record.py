@@ -18,7 +18,12 @@ from epap.signing import CanonicalError, canonical_bytes, is_hex, sha256_hex
 from evidence import EvidenceError
 from mission_dispatch.quarantine import inline
 
-SCHEMA = "evidence-record-v1"
+SCHEMA_V1 = "evidence-record-v1"
+# v2 (MISSION-DISPATCH-001 Amendment 073): the subject names the repository the action concerns, since one hub's
+# pipeline serves many repositories (MISSION-ROUTER-001 Amendment 030). A run's chain is one schema throughout; v1
+# chains written before it still verify.
+SCHEMA = "evidence-record-v2"
+SCHEMAS = (SCHEMA_V1, SCHEMA)
 CLASSES = ("read", "write", "send", "delete", "decide", "refuse", "withdraw")  # delete: Amendment 030
 RESULTS = ("done", "refused", "failed")
 AUTHORITY_KINDS = ("plan", "hitl_command", "spec_rule")
@@ -75,7 +80,9 @@ ACTIONS: Mapping[str, str] = {
 
 FIELDS = frozenset({"schema", "id", "seq", "time", "actor", "action", "class", "subject", "inputs", "outputs",
                     "result", "reason", "authority", "prev", "withdraws"})
-SUBJECT_FIELDS = frozenset({"mission", "round", "run", "pr", "commit"})
+SUBJECT_FIELDS_V1 = frozenset({"mission", "round", "run", "pr", "commit"})
+SUBJECT_FIELDS = SUBJECT_FIELDS_V1 | {"repo"}
+_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -87,9 +94,10 @@ def digest(value: Any) -> str:
     return sha256_hex(canonical_bytes(value))
 
 
-def genesis(run: str) -> str:
-    """The ``prev`` of a run's first record: bound to the run, so a record cannot be moved into another run."""
-    return digest({"schema": SCHEMA, "run": run})
+def genesis(run: str, schema: str = SCHEMA) -> str:
+    """The ``prev`` of a run's first record: bound to the run and to its chain's schema, so a record cannot be moved
+    into another run, nor a chain read as the other schema."""
+    return digest({"schema": schema, "run": run})
 
 
 def record_id(run: str, seq: int) -> str:
@@ -111,11 +119,15 @@ def problems(rec: object) -> list:
     missing = FIELDS - keys - {"withdraws"}
     if missing:
         return out + [f"missing fields: {', '.join(sorted(missing))}"]
-    if rec["schema"] != SCHEMA:
-        out.append(f"schema must be {SCHEMA}")
+    if rec["schema"] not in SCHEMAS:
+        out.append(f"schema must be one of {', '.join(SCHEMAS)}")
+    fields = SUBJECT_FIELDS_V1 if rec["schema"] == SCHEMA_V1 else SUBJECT_FIELDS
     subject = rec["subject"]
-    if not (isinstance(subject, dict) and set(subject) == SUBJECT_FIELDS):
-        return out + [f"subject must have exactly: {', '.join(sorted(SUBJECT_FIELDS))}"]
+    if not (isinstance(subject, dict) and set(subject) == fields):
+        return out + [f"subject must have exactly: {', '.join(sorted(fields))}"]
+    if "repo" in subject and not (subject["repo"] is None
+                                  or (isinstance(subject["repo"], str) and _REPO.fullmatch(subject["repo"]))):
+        out.append("subject.repo must be owner/name or null")
     run = subject["run"]
     if not (isinstance(run, str) and _RUN.fullmatch(run)):
         out.append("subject.run must be a run id")
@@ -178,6 +190,7 @@ def problems(rec: object) -> list:
 def make(*, run: str, seq: int, prev: str, time: str, actor: str, account_id: Optional[int], action: str,
          result: str, authority_kind: str, authority_ref: str, reason: str = "", mission: Optional[str] = None,
          round_n: Optional[int] = None, pr: Optional[int] = None, commit: Optional[str] = None,
+         repo: Optional[str] = None,
          inputs: Optional[Mapping[str, str]] = None, outputs: Optional[Mapping[str, str]] = None,
          withdraws: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """A record, with its class taken from the closed list and its reason and authority passed through the
@@ -186,7 +199,7 @@ def make(*, run: str, seq: int, prev: str, time: str, actor: str, account_id: Op
         "schema": SCHEMA, "id": record_id(run, seq), "seq": seq, "time": time,
         "actor": {"name": actor, "account_id": account_id},
         "action": action, "class": ACTIONS.get(action, ""),
-        "subject": {"mission": mission, "round": round_n, "run": run, "pr": pr, "commit": commit},
+        "subject": {"mission": mission, "round": round_n, "run": run, "pr": pr, "commit": commit, "repo": repo},
         "inputs": dict(inputs or {}), "outputs": dict(outputs or {}),
         "result": result, "reason": inline(reason, REASON_LIMIT),
         "authority": {"kind": authority_kind, "ref": inline(authority_ref, REF_LIMIT)},

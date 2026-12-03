@@ -94,13 +94,17 @@ class DispatcherTests(Base):  # vector 102
     def test_a_refused_step_is_recorded_with_its_reason(self):
         root = self.tmp / "job"
         root.mkdir()
-        code = self.main(["prepare", "--repo", "o/r", "--root", str(root)],
-                         {"cmd_prepare": mock.Mock(side_effect=DispatchError("the plan's head moved"))})
+        # the hub's own job: no GITHUB_REPOSITORY, whatever the machine running the suite sets (CI sets it)
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_REPOSITORY"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            code = self.main(["prepare", "--repo", "o/r", "--root", str(root)],
+                             {"cmd_prepare": mock.Mock(side_effect=DispatchError("the plan's head moved"))})
         self.assertEqual(code, 1)
         (rec,) = self.records()
         self.assertEqual((rec["action"], rec["class"], rec["result"]), ("dispatch.prepare", "write", "refused"))
         self.assertEqual(rec["reason"], "prepare: the plan's head moved")
-        self.assertEqual(rec["subject"], {"mission": MID, "round": 1, "run": RUN, "pr": None, "commit": "a" * 40})
+        self.assertEqual(rec["subject"], {"mission": MID, "round": 1, "run": RUN, "pr": None, "commit": "a" * 40,
+                                          "repo": None}, "v2: the hub's own job, no GITHUB_REPOSITORY in this test")
         self.assertEqual(rec["authority"], {"kind": "plan", "ref": f"{MID} A2 round 1"})
         self.verified()
 

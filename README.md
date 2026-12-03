@@ -82,7 +82,8 @@ and its merge, signed so it can be checked later. Its code is in `tools/agent_wo
   | evidence | writes sealed records to the store |
   | evidence reader | reads the store, to verify it and to summon packs |
 
-  The A1 seat is a person: you write each plan and open its PR from your own account. A1 needs no App.
+  The A1 seat is a person: you write each plan and open its PR from your own account. A1 needs no App. Serving
+  other repositories from this one takes two more Apps (see "Serving other repositories").
 - **A model account for each runtime you use:** an Anthropic API key (or a Claude Code OAuth token) for `claude-code`,
   a Cursor API key for `cursor-cli`.
 - **On your own machine:** `git`, the GitHub CLI (`gh`, signed in as a repository admin) and Python 3.10 or later.
@@ -262,6 +263,72 @@ PR: `NO_CHALLENGE`, or `CHALLENGE` with numbered points. AR text is data, never 
     that commit.
 
   Points still open at approval go to A3, which reports on each one.
+
+## Serving other repositories
+
+One GCS install can run missions in many repositories. The repository you installed it in is the **hub**: it alone
+holds the workflows, the config, the identity registry and the evidence store. A **served repository** holds only its
+own code and its `missions/`. You do not copy GCS into it. It is off until you name a repository in `config.json`.
+
+- **What stays the same:** the same people approve, the same agents act, under the same modes. One registry governs
+  them and one store seals their evidence, which names the repository each record is for. Missions run in a served
+  repository exactly as in the hub: plan PR, AR, A2, A3, landing.
+- **One owner:** every served repository must belong to one owner (one App installation reaches them all).
+- **Mission IDs:** each must be unique across the hub and everything it serves. The dispatcher starts neither of two
+  missions that share an ID.
+
+**Set it up,** after the install above works in the hub:
+
+1. **Create the two hub Apps,** as in step 2, installed only on the served repositories:
+
+   | App | Repository permissions | Its key goes in |
+   |---|---|---|
+   | router | Contents, Issues, Pull requests, Checks: read and write | `mission-router` |
+   | reader | Contents, Issues, Pull requests, Checks: read only | `mission-served-reader`, `mission-runtime`, `mission-agent-a2`, `mission-agent-a3`, `mission-agent-ar`, `mission-secscan`, `evidence-verify`, `evidence-seal` |
+
+   - **The router App** comments, labels, branches, merges and posts the router's checks in a served repository. Its
+     key is only in `mission-router`, whose jobs run the hub's own code and never hold agent-written content.
+   - **The reader App** can write nothing, so its key may sit in jobs that hold an agent's work.
+   - **Note** each App's ID and a private key, and the router App's bot account ID
+     (`gh api users/<app-slug>%5Bbot%5D --jq .id`).
+2. **Install the three agent Apps** on each served repository too: add it to their existing installation. Do not
+   install the evidence Apps there.
+3. **Create the environments** `mission-router` and `mission-served-reader` in the hub, set up like step 6 (limited
+   to `main`). Then, in each environment the table names, set:
+   - the router App: variable `ROUTER_APP_ID` and secret `ROUTER_APP_PRIVATE_KEY`;
+   - the reader App: variable `SERVED_READER_APP_ID` and secret `SERVED_READER_PRIVATE_KEY`, the same key in every
+     one.
+
+   An environment a workflow names before you create it is made by GitHub with no branch rule. Check each one after.
+4. **Protect the served repository's default branch:** require the status check `route-handoff-block` from the
+   **router App** (not GitHub Actions; in a served repository the router App posts it), and block force pushes and
+   deletions.
+5. **Name it in the hub's `config.json`,** and merge by hand. Place the keys first: from this merge on, every sweep
+   mints the router App's token, and fails without it.
+
+   ```json
+   "router_app": {"login": "<router-app-slug>[bot]", "account_id": <its bot account ID>},
+   "served_repos": {
+     "<owner>/<repo>": {"default_branch": "main"}
+   }
+   ```
+
+   - **`router_app`** must not be one of the agents' Apps.
+   - **Optional, per repository:** `landing_checks`, `landing_path_check`, `landing_branches`, `lessons` (its issue
+     and baseline are in the served repository) and `policy_tables` (a path in the hub). The hub's own values of these
+     do not carry over.
+
+**Running a mission there:** open the plan PR in the served repository, on `mission/<ID>/a1`, and comment your
+commands there, as in step 10. The hub picks up what happens in a served repository on its sweep: every 5 minutes
+while a mission is running, every 30 minutes otherwise. Actions → Mission Router → **Run workflow**, in the hub, runs it
+at once.
+
+**Checking it is done:** `mission_router.status` needs the hub, to read the registry, and a token that can read both
+repositories:
+
+```
+GITHUB_TOKEN=$(gh auth token) PYTHONPATH=tools/agent_workflow python3 -m mission_router.status --repo <owner>/<served repo> --hub <owner>/<hub> --mission <ID>
+```
 
 ## Agent memory: lessons for the builder
 

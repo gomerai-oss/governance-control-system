@@ -36,7 +36,7 @@ WORKFLOW = _LIVE if _LIVE.is_file() else REPO_ROOT / "packaging" / "workflows" /
 HEAD = "a" * 40
 BASE = "b" * 40
 KEY = "sk-proj-" + "K" * 40
-JOB = {"kind": "mission", "subject": "M-SCAN-001", "pr": 41, "head_sha": HEAD, "base_ref": "main"}
+JOB = {"kind": "mission", "subject": "M-SCAN-001", "pr": 41, "head_sha": HEAD, "base_ref": "main", "repo": ""}
 OK = {"ok": True, "status": 200, "reason": "accepted"}
 
 
@@ -151,8 +151,8 @@ class Vector211RouterTargets(unittest.TestCase):
                                        self.raw(9, stack_branch("S-ONE"), draft=True)]}
         found = secscan.scan_targets(fake)
         self.assertEqual(found, [
-            {"kind": "mission", "subject": "M-SCAN-001", "pr": 1, "head_sha": HEAD, "base_ref": "main"},
-            {"kind": "stack", "subject": "S-ONE", "pr": 8, "head_sha": BASE, "base_ref": "main"}])
+            {"kind": "mission", "subject": "M-SCAN-001", "pr": 1, "head_sha": HEAD, "base_ref": "main", "repo": ""},
+            {"kind": "stack", "subject": "S-ONE", "pr": 8, "head_sha": BASE, "base_ref": "main", "repo": ""}])
 
     def test_before_a_survey_there_is_nothing(self):
         fake, _ = self.router({})
@@ -754,11 +754,21 @@ class WorkflowJobs(unittest.TestCase):
         self.assertNotIn("npm ", json.dumps(scan["steps"]))
 
     def test_report_job_holds_no_secret(self):
+        """It reads the scanner's result, so no secret reaches a step that runs code. The one key it holds (the router
+        App's, MISSION-ROUTER-001 Amendment 031) goes only to the token action, for a token over the job's repository
+        that may do no more than the job's own GITHUB_TOKEN."""
         report = self.jobs["secscan-report"]
-        self.assertNotIn("secrets.", json.dumps(report))
-        self.assertNotIn("environment", report)
         self.assertEqual(report["permissions"], {"contents": "read", "checks": "write", "pull-requests": "write"})
         self.assertIn("secscan", report["needs"])
+        self.assertEqual(report["environment"], "mission-router")
+        holding = [st for st in report["steps"] if "secrets." in json.dumps(st)]
+        self.assertEqual(len(holding), 1)
+        (mint,) = holding
+        self.assertTrue(mint["uses"].startswith("actions/create-github-app-token@"))
+        self.assertEqual(mint["with"]["private-key"], "${{ secrets.ROUTER_APP_PRIVATE_KEY }}")
+        self.assertEqual(mint["with"]["repositories"], "${{ steps.target.outputs.name }}")
+        asked = {k[len("permission-"):]: v for k, v in mint["with"].items() if k.startswith("permission-")}
+        self.assertEqual(asked, report["permissions"])
 
     def test_names_match_busy(self):
         for name in (self.jobs["secscan"]["name"], self.jobs["secscan-report"]["name"]):

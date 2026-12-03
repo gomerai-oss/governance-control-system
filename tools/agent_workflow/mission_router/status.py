@@ -60,6 +60,8 @@ def pr_status(request: Callable, hitl_logins, number: int) -> Tuple[bool, str]:
 def main(argv: Optional[list] = None, make_router: Optional[Callable] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", required=True)
+    parser.add_argument("--hub", default="", help="the hub, when --repo is a repository it serves (MISSION-ROUTER-001 "
+                                                  "Amendment 030): its identity registry is read there")
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--mission")
     which.add_argument("--pr", type=int)
@@ -75,9 +77,19 @@ def main(argv: Optional[list] = None, make_router: Optional[Callable] = None) ->
             if make_router is None:
                 from router_spec002.policy import load_tables, normalize_path
                 from .gate import classify_or_raise
-                gh = GitHub(os.environ.get("GITHUB_TOKEN", ""), args.repo)
-                router = MissionRouter(gh, config, classify_or_raise(load_tables(), normalize_path), dry_run=True,
-                                       log=lambda *_: None)
+                from . import served as served_mod
+                token = os.environ.get("GITHUB_TOKEN", "")
+                gh = GitHub(token, args.repo)
+                if args.repo in served_mod.repos(config):
+                    if not args.hub:
+                        raise ValueError(f"{args.repo} is served by a hub: name it with --hub")
+                    router = MissionRouter(gh, served_mod.effective(config, args.repo),
+                                           classify_or_raise(load_tables(), normalize_path), dry_run=True,
+                                           log=lambda *_: None, hub=GitHub(token, args.hub),
+                                           hub_branch=config["default_branch"])
+                else:
+                    router = MissionRouter(gh, config, classify_or_raise(load_tables(), normalize_path), dry_run=True,
+                                           log=lambda *_: None)
             else:
                 router = make_router(config)
             done, line = mission_status(router, args.mission)

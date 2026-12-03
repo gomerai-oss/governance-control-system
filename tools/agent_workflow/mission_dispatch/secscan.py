@@ -31,6 +31,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from mission_router.served import REPO_RE
 from mission_router.model import (MISSION_ID_RE, SHA_RE, STACK_ID_RE, MissionInputError, parse_stage_branch,
                                   parse_verdict, verdict_path)
 
@@ -98,6 +99,7 @@ class ScanJob:
     pr: int
     head_sha: str
     base_ref: str
+    repo: str = ""  # the served repository, or "" for the hub (router Amendment 030)
 
     @property
     def name(self) -> str:
@@ -117,17 +119,19 @@ class ScanJob:
                 and isinstance(data["head_sha"], str) and SHA_RE.fullmatch(data["head_sha"])
                 and isinstance(data["base_ref"], str) and 0 < len(data["base_ref"]) <= 200
                 and re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", data["base_ref"])
-                and ".." not in data["base_ref"]):
+                and ".." not in data["base_ref"]
+                and isinstance(data["repo"], str) and (data["repo"] == "" or REPO_RE.fullmatch(data["repo"]))):
             raise ScanError("the scan job description is malformed")
         return cls(**data)
 
 
-def scan_targets(router: Any) -> List[dict]:
+def scan_targets(router: Any, repo: str = "") -> List[dict]:
     """The open PRs the security scan is for (SECURITY-SCAN-SPEC-001 §3, MISSION-DISPATCH-001 Amendment 036), read
     from ``router`` after its ``survey``, which loaded its open PRs; the router itself is unchanged. Each A3 PR into a
     landing branch whose verdict at its head is PASS, and each stack's landing PR, as
     ``{"kind", "subject", "pr", "head_sha", "base_ref"}`` (``kind`` ``"mission"`` or ``"stack"``). A draft, or a PR
-    whose head is in another repository, is left out. Writes nothing."""
+    whose head is in another repository, is left out. ``repo`` names the served repository the router works in, ""
+    for the hub (router Amendment 030). Writes nothing."""
     found = []
     for mid, prs in sorted(getattr(router, "_open_prs", {}).items()):
         for raw in prs:
@@ -143,13 +147,13 @@ def scan_targets(router: Any) -> List[dict]:
                 continue  # no readable verdict: the router rejects it, and there is nothing to scan
             if verdict.verdict == "PASS":
                 found.append({"kind": "mission", "subject": mid, "pr": int(raw["number"]), "head_sha": head_sha,
-                              "base_ref": raw["base"]["ref"]})
+                              "base_ref": raw["base"]["ref"], "repo": repo})
     for sid, prs in sorted(getattr(router, "_landing_prs", {}).items()):
         for raw in prs:
             if raw.get("draft") or ((raw.get("head") or {}).get("repo") or {}).get("full_name") != router.gh.repo:
                 continue
             found.append({"kind": "stack", "subject": sid, "pr": int(raw["number"]), "head_sha": raw["head"]["sha"],
-                          "base_ref": raw["base"]["ref"]})
+                          "base_ref": raw["base"]["ref"], "repo": repo})
     return found
 
 
@@ -164,13 +168,15 @@ def busy_scans(other_runs: Sequence[Sequence[dict]]) -> set:
     return busy
 
 
-def scanned(check_runs: Sequence[dict]) -> bool:
-    """Whether the head already has this workflow's ``security-scan`` check run, of any outcome."""
-    return any((r.get("app") or {}).get("slug") == CHECK_APP for r in check_runs)
+def scanned(check_runs: Sequence[dict], trusted: str = CHECK_APP) -> bool:
+    """Whether the head already has this workflow's ``security-scan`` check run, of any outcome. ``trusted`` is the
+    App that posts it: GitHub Actions in the hub, the router App in a served repository (MISSION-DISPATCH-001
+    Amendment 073)."""
+    return any((r.get("app") or {}).get("slug") == trusted for r in check_runs)
 
 
 def plan_scans(targets: Sequence[Mapping[str, Any]], check_runs: Callable[[str], Sequence[dict]],
-               busy: set) -> Tuple[List[ScanJob], List[str]]:
+               busy: set, trusted: str = CHECK_APP) -> Tuple[List[ScanJob], List[str]]:
     """The scans due: every target whose head has no check run yet and that no other run is scanning."""
     jobs, notes = [], []
     for target in targets:
@@ -181,7 +187,7 @@ def plan_scans(targets: Sequence[Mapping[str, Any]], check_runs: Callable[[str],
             continue
         if (job.pr, job.head_sha) in busy:
             notes.append(f"scan: PR #{job.pr} at {job.head_sha[:12]} is being scanned by another run")
-        elif scanned(check_runs(job.head_sha)):
+        elif scanned(check_runs(job.head_sha), trusted):
             notes.append(f"scan: PR #{job.pr} at {job.head_sha[:12]} already has its {CHECK_NAME} check")
         else:
             jobs.append(job)

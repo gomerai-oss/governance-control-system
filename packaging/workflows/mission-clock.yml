@@ -27,6 +27,9 @@ jobs:
     name: mission-router
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The router App's key (MISSION-ROUTER-001 Amendment 031): the router acts in the repositories this hub serves
+    # through it. Deployable from the default branch only.
+    environment: mission-router
     permissions:
       contents: write
       pull-requests: write
@@ -52,9 +55,30 @@ jobs:
           echo "EVIDENCE_DIR=$RUNNER_TEMP/evidence" >> "$GITHUB_ENV"
           echo "EVIDENCE_RUN=gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-router" >> "$GITHUB_ENV"
 
+      - name: Name the repositories this hub serves (MISSION-ROUTER-001 Amendments 030 and 031)
+        id: served
+        env:
+          PYTHONPATH: tools/agent_workflow
+        run: python3 -B -m mission_router.served list
+
+      - name: Mint the router App's token for them (contents, pull requests, issues and checks write)
+        id: router_app
+        if: steps.served.outputs.count != '0'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.ROUTER_APP_ID }}
+          private-key: ${{ secrets.ROUTER_APP_PRIVATE_KEY }}
+          owner: ${{ steps.served.outputs.owner }}
+          repositories: ${{ steps.served.outputs.names }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-checks: write
+
       - name: Sweep missions
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVED_TOKEN: ${{ steps.router_app.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PYTHONPATH: tools/agent_workflow
           DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
