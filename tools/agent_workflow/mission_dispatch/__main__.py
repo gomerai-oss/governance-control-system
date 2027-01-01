@@ -6,6 +6,8 @@
     PYTHONPATH=tools/agent_workflow python3 -m mission_dispatch prepare --repo OWNER/REPO --root DIR [--checks-report DIR]
     PYTHONPATH=tools/agent_workflow python3 -m mission_dispatch run     --root DIR
     PYTHONPATH=tools/agent_workflow python3 -m mission_dispatch collect --root DIR --out DIR
+    PYTHONPATH=tools/agent_workflow python3 -m mission_dispatch generate --artifact DIR --source TREE --root DIR \
+        --work DIR --out DIR [--run-as USER]
     PYTHONPATH=tools/agent_workflow python3 -m mission_dispatch publish --repo OWNER/REPO --root DIR --artifact DIR
     PYTHONPATH=tools/agent_workflow python3 -m mission_dispatch report  --repo OWNER/REPO
     PYTHONPATH=tools/agent_workflow python3 -m mission_dispatch perform --stage check  --repo OWNER/REPO --out DIR
@@ -18,6 +20,7 @@ Environment, per step (each step gets only what it needs):
                            GITHUB_TOKEN (the workflow's own token; plan also reads this workflow's runs,
                            report also posts on the tracking issue)
     checks                 nothing: it runs the code under review, so it gets no credential
+    generate               nothing: it runs the plan's commands on A2's change (Amendment 074)
     publish, land          READ_TOKEN (the workflow's token), AGENT_TOKEN, AGENT_SLUG and APP_ID (the agent App;
                            APP_ID must be the registry's, Amendment 013)
     collect                the runtime's model login, only to refuse a change that contains it
@@ -63,6 +66,9 @@ from .dispatch import (
     REFUSAL_MAX_CHARS,
     RESULT_FILE,
     TRANSCRIPT_FILE,
+    GENERATED_FILE,
+    GENERATE_JSON,
+    generate,
     DispatchError,
     key_problems,
     busy_lanes,
@@ -142,12 +148,20 @@ def _place(args, repo: str) -> Tuple[str, dict, Optional[GitHub]]:
     missions (``repo`` "" or the hub) have the hub's config and no separate hub client. A served repository has its
     effective config, and the hub's client (GITHUB_TOKEN) for what lives in the hub: the identity registry and this
     workflow's own runs. Any other repository is refused: a job may name only one the hub serves."""
-    config = load_config()
     if not repo or repo == args.repo:
-        return args.repo, config, None
+        return args.repo, load_config(), None
+    return repo, _repo_config(repo), GitHub(_env("GITHUB_TOKEN"), args.repo)
+
+
+def _repo_config(repo: str) -> dict:
+    """The config a job in ``repo`` works by: the hub's for "" (the hub), else the served repository's effective config
+    (router Amendment 030). Any other repository is refused."""
+    config = load_config()
+    if not repo:
+        return config
     if repo not in served_mod.repos(config):
         raise DispatchError(f"{repo} is not a repository this hub serves")
-    return repo, served_mod.effective(config, repo), GitHub(_env("GITHUB_TOKEN"), args.repo)
+    return served_mod.effective(config, repo)
 
 
 def _repo_gh(args, repo: str, token_env: str = "GITHUB_TOKEN") -> Tuple[GitHub, dict, Optional[GitHub]]:
@@ -454,16 +468,17 @@ def cmd_due(args) -> int:
 
 def cmd_checks(args) -> int:
     job = _job()
-    _quarantine_mode(load_config())
+    config = _repo_config(job.repo)  # Amendment 075: a served repository's own landing checks, never the hub's
+    _quarantine_mode(config)
     network = None
     if args.run_as:  # §3h: the checks account's network is closed (or counted) before the first check
         try:
-            network = blast.CheckNetwork(args.run_as, blast.mode(load_config()))
+            network = blast.CheckNetwork(args.run_as, blast.mode(config))
             _log(f"{job.key}: checks network {network.close()['network']} (blast radius {network.mode})")
         except blast.BlastError as exc:
             raise DispatchError(str(exc)) from None
     landing = None
-    commands = _landing_checks(load_config())
+    commands = _landing_checks(config)
     if commands and job.role == "A3":  # Amendment 048: the landing branch's own checks, on the merged tree
         info = {"branch": job.landing_branch, "head": "", "merged": False, "error": "the landing tree was not built"}
         if args.landing_info and Path(args.landing_info).is_file() and not Path(args.landing_info).is_symlink():
@@ -485,6 +500,31 @@ def cmd_checks(args) -> int:
     return 0
 
 
+def cmd_generate(args) -> int:
+    """Amendment 074: the plan's generate commands on A2's change, as the checks account, no credential."""
+    job = _job()
+    config = load_config()
+    mode = _quarantine_mode(config)
+    if not job.generate:
+        _log(f"{job.key}: the plan declares no generate commands")
+        return 0
+    network = None
+    if args.run_as:  # §3h: closed (or counted) before the first command, as for the checks
+        try:
+            network = blast.CheckNetwork(args.run_as, blast.mode(config))
+            _log(f"{job.key}: generate network {network.close()['network']} (blast radius {network.mode})")
+        except blast.BlastError as exc:
+            raise DispatchError(str(exc)) from None
+    record = generate(job, Path(args.artifact), Path(args.source).resolve(), Path(args.root), Path(args.work), Path(args.out),
+                      os.environ, timeout=args.timeout, run_as=args.run_as or None, quarantine_mode=mode, log=_log)
+    if network is not None:
+        _log(f"{job.key}: generate network report: {json.dumps(network.report(), sort_keys=True)}")
+    _log(f"{job.key}: {len(job.generate)} generate command(s) ran; {len(record['paths'])} file(s) generated: "
+         + ", ".join(record["paths"]))
+    _NOTE.update(agent_patch=record["agent_patch"])
+    return 0
+
+
 def _landing_checks(config: dict) -> tuple:
     try:
         return landing_mod.checks(config)
@@ -496,7 +536,7 @@ def cmd_landing_tree(args) -> int:
     """Amendment 048: the commit under review merged onto its landing branch, for the landing checks. Nothing is built
     when ``config.json`` names no ``landing_checks``, or for a job that is not A3."""
     job = _job()
-    if job.role != "A3" or not _landing_checks(load_config()):
+    if job.role != "A3" or not _landing_checks(_repo_config(job.repo)):
         _log(f"{job.key}: no landing checks")
         return 0
     info = landing_tree(Path(args.review), Path(args.out), job.landing_branch, os.environ)
@@ -510,7 +550,7 @@ def cmd_baseline_due(args) -> int:
     """Amendment 052: outputs ``due`` and ``head``: whether a landing check failed on the merged tree, and the landing
     branch's head the baseline job checks out to run it again alone."""
     job = _job()
-    head, failed = baseline_due(job, Path(args.checks), _landing_checks(load_config()))
+    head, failed = baseline_due(job, Path(args.checks), _landing_checks(_repo_config(job.repo)))
     _output("due", "true" if failed else "false")
     _output("head", head)
     _log(f"{job.key}: " + (f"{len(failed)} failed landing check(s) to run again on {job.landing_branch} at {head}"
@@ -523,7 +563,7 @@ def cmd_baseline(args) -> int:
     unprivileged checks account, in a job where no code under review has run."""
     job = _job()
     record = run_baseline(job, Path(args.root), Path(args.checks), Path(args.out), os.environ,
-                          _landing_checks(load_config()), run_as=args.run_as)
+                          _landing_checks(_repo_config(job.repo)), run_as=args.run_as)
     failing = sum(1 for r in record["results"] if not r["passed"])
     _log(f"{job.key}: {failing} of {len(record['results'])} failed landing check(s) fail on "
          f"{job.landing_branch} alone too")
@@ -812,7 +852,8 @@ def cmd_publish(args) -> int:
                      _env("READ_TOKEN"), _env("AGENT_TOKEN"), f"{_env('AGENT_SLUG')}[bot]", os.environ,
                      agent.create_pull, os.environ.get("RUN_URL", ""),
                      checks_dir=Path(args.checks) if args.checks else None, quarantine_mode=mode, log=_log,
-                     substrate_declared=declared, landing_checks=_landing_checks(config))
+                     substrate_declared=declared, landing_checks=_landing_checks(config),
+                     generated_dir=Path(args.generated) if getattr(args, "generated", "") else None)
     if result["status"] == "skipped":
         _log(f"{job.key}: not published: {result['reason']}")
     else:
@@ -1078,7 +1119,7 @@ def write_refusal(path: str, reason: str) -> None:
 # What a step learned that its record carries (§3m item 1): publish's PR and commit, report's comment digest.
 _NOTE: dict = {}
 STEP_ACTIONS = {"prepare": "dispatch.prepare", "run": "dispatch.run", "collect": "dispatch.collect",
-                "publish": "dispatch.publish", "report": "dispatch.report", "registry-check": "dispatch.refusal"}
+                "generate": "dispatch.generate", "publish": "dispatch.publish", "report": "dispatch.report", "registry-check": "dispatch.refusal"}
 SCAN_ACTIONS = {"scan": "dispatch.scan", "scan-report": "dispatch.scan_report"}  # Amendment 036
 DISPATCH_ACTOR, CHECKS_ACTOR, GATEWAY_ACTOR, EGRESS_ACTOR = "mission-dispatch", "mission-checks", "mcp-gateway", "egress-proxy"
 APP_GATEWAY_ACTOR = "app-gateway"
@@ -1287,7 +1328,7 @@ def record_step(recorder, args, result: str, reason: str) -> None:
     if step in ("checks", "baseline"):
         _record_checks(recorder, step, Path(args.out) / (CHECKS_JSON if step == "checks" else BASELINE_JSON), base)
         return
-    outputs = {}
+    outputs, inputs = {}, {}
     if step == "prepare":
         outputs = evidence_producer.file_digests(root / binding.BINDING_DIR,
                                                  [binding.BINDING_FILE, provenance.RECORD_FILE])
@@ -1323,6 +1364,13 @@ def record_step(recorder, args, result: str, reason: str) -> None:
                                                        f"{binding.OUT_DIR}/{binding.APP_DECISIONS_OUT}",
                                                        f"{binding.OUT_DIR}/{binding.APP_DRAFTS_OUT}",
                                                        blast.EGRESS_LOG])
+    elif step == "generate":  # Amendment 074: its input is A2's change, by the digest collect sealed
+        if not job.generate:
+            return
+        outputs = evidence_producer.file_digests(Path(args.out), [GENERATED_FILE, GENERATE_JSON])
+        artifact_patch = Path(args.artifact) / PATCH_FILE
+        if artifact_patch.is_file() and not artifact_patch.is_symlink():
+            inputs = {PATCH_FILE: evidence_producer.file_digest(artifact_patch)}
     elif step == "publish":
         outputs = {"commit": evidence_producer.text_digest(str(_NOTE["commit"]))} if _NOTE.get("commit") else {}
     elif step == "report":
@@ -1330,7 +1378,8 @@ def record_step(recorder, args, result: str, reason: str) -> None:
     actor = job.login if step == "publish" and job.login else DISPATCH_ACTOR
     pr = _NOTE.get("pr") if step == "publish" else None
     recorder.record(actor=actor, account_id=None, action=STEP_ACTIONS[step], result=result,
-                    reason=reason or result, outputs=outputs, pr=pr or None, **base)
+                    reason=reason or result, outputs=outputs, pr=pr or None, **({"inputs": inputs} if inputs else {}),
+                    **base)
     if step == "collect":
         out = Path(args.out)
         gateway_log = out / binding.OUT_DIR / "gateway-evidence.jsonl"
@@ -1397,7 +1446,16 @@ def main(argv=None) -> int:
     sub.choices["collect"].add_argument("--out", required=True)
     sub.choices["publish"].add_argument("--artifact", required=True)
     sub.choices["publish"].add_argument("--checks", default="", help="the checks job's results (A3 PASS, §3j item 3)")
-    for name in ("prepare", "run", "registry-check", "collect", "publish"):  # §3j item 10: every refusing step
+    sub.choices["publish"].add_argument("--generated", default="", help="the generate job's output (Amendment 074)")
+    gen = sub.add_parser("generate", help="the plan's generate commands on A2's change (Amendment 074)")
+    gen.add_argument("--artifact", required=True, help="the agent job's change")
+    gen.add_argument("--source", required=True, help="a local checkout holding the job's base commit")
+    gen.add_argument("--root", required=True, help="where to clone it (git dir outside the tree)")
+    gen.add_argument("--work", required=True, help="the copy the commands run in")
+    gen.add_argument("--out", required=True)
+    gen.add_argument("--run-as", default="", help="unprivileged account to run the commands as")
+    gen.add_argument("--timeout", type=float, default=900.0)
+    for name in ("prepare", "run", "registry-check", "collect", "generate", "publish"):  # §3j item 10: every refusing step
         sub.choices[name].add_argument("--refusal", default="", help="where to record why this step refused")
     sub.choices["report"].add_argument("--refusal", action="append", help="a refusal record from collect or publish")
     # Amendment 068: no workflow passes it since; still accepted, so a workflow copied before then keeps reporting
@@ -1425,6 +1483,7 @@ def main(argv=None) -> int:
     performing.add_argument("--plan", default="", help="where check wrote the plan")
     args = parser.parse_args(argv)
     steps = {"blast-mode": cmd_blast_mode, "tree-install": cmd_tree_install, "registry-check": cmd_registry_check, "provenance-fetch": cmd_provenance_fetch, "plan": cmd_plan, "due": cmd_due, "checks": cmd_checks, "landing-tree": cmd_landing_tree, "baseline-due": cmd_baseline_due, "baseline": cmd_baseline, "prepare": cmd_prepare, "run": cmd_run, "collect": cmd_collect,
+             "generate": cmd_generate,
              "publish": cmd_publish, "report": cmd_report, "land": cmd_land, "perform": cmd_perform,
              "scan-prepare": cmd_scan_prepare, "scan": cmd_scan, "scan-report": cmd_scan_report}
     recorder = evidence_producer.Recorder.from_env(os.environ)

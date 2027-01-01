@@ -254,6 +254,20 @@ class CheckerTests(unittest.TestCase):
         found = pack.store_problems(self.store, self.keys, self.hub_clone, ("main",), HUB)
         self.assertTrue(any(f"attests a landing in {SERVED}, and this check has no clone of it" in p for p in found))
 
+    def test_v326_a_retired_repository_is_cloned_and_its_old_record_passes(self):
+        """Vector 326 (Amendment 077): the record that failed every Evidence Verify run, a commit in a repository the hub
+        no longer serves, passes once the retired repository's clone is given, and still fails without it."""
+        cfg = {"retired_served": {SERVED: {"default_branch": "main"}}}  # SERVED is not in served_repos
+        from evidence import __main__ as cli
+        clones = cli._served_clones(cfg, [f"{SERVED}={self.app_clone}"])
+        self.assertEqual(clones, {SERVED: (self.app_clone, ["main"])})
+        report = verify.verify_store(self.store, self.keys, git=self.hub_clone, own=HUB,
+                                     clones={repo: path for repo, (path, _) in clones.items()})
+        self.assertTrue(report.ok, report.failure)
+        self.assertFalse(verify.verify_store(self.store, self.keys, git=self.hub_clone, own=HUB).ok)
+        with self.assertRaises(EvidenceError):
+            cli._served_clones({}, [f"{SERVED}={self.app_clone}"])  # neither served nor retired: refused
+
     def test_v318_the_served_clone_must_hold_the_landing(self):
         other = self.root / "other"
         repo_with_commit(other, "another repository's code\n")

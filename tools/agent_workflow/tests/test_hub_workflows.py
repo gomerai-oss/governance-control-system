@@ -144,7 +144,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIn(step["with"]["repositories"], ("${{ steps.target.outputs.name }}",
                                                                  "${{ steps.served.outputs.names }}"))
                     self.assertTrue(job.get("environment"), "the reader key is held in an environment")
-        self.assertEqual(found, 10)
+        self.assertEqual(found, 11)  # dispatch Amendment 074: the generate job
 
     def test_v156_every_agent_token_names_the_jobs_repository(self):
         for wf, name, job in _jobs():

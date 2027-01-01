@@ -47,16 +47,20 @@ from evidence import verify
 
 
 def _served_clones(config: dict, pairs) -> dict:
-    """``--served-clone owner/name=path`` for the checker: each repository the hub serves, with its clone and its
-    landing branches (its default branch and the landing branches it names; Amendment 073)."""
+    """``--served-clone owner/name=path`` for the checker: each repository the hub serves or retired, with its clone and
+    its landing branches (its default branch and the landing branches it names; Amendments 073 and 077)."""
     from mission_router import served as served_mod
     out = {}
     for pair in pairs or []:
         repo, _, path = str(pair).partition("=")
-        if repo not in served_mod.repos(config) or not path:
-            raise EvidenceError(f"--served-clone {pair}: not a repository this hub serves, as owner/name=path")
-        entry = served_mod.effective(config, repo)
-        out[repo] = (Path(path), [entry["default_branch"], *(entry.get("landing_branches") or [])])
+        if repo not in (*served_mod.repos(config), *served_mod.retired(config)) or not path:
+            raise EvidenceError(f"--served-clone {pair}: not a repository this hub serves or retired, as "
+                                "owner/name=path")
+        if repo in served_mod.repos(config):
+            entry = served_mod.effective(config, repo)
+            out[repo] = (Path(path), [entry["default_branch"], *(entry.get("landing_branches") or [])])
+        else:
+            out[repo] = (Path(path), served_mod.retired_branches(config, repo))
     return out
 
 

@@ -148,6 +148,7 @@ class Manifest:
     landing: str = "per-leg"  # "stack": passed work waits on the stack branch until the whole stack passed
     deliverables: Tuple[str, ...] = ()  # exact files the plan says A2 creates or changes; checked before approval
     branch: Optional[str] = None  # the final merge target (Amendment 008); None: the router's default branch
+    generate: Tuple[str, ...] = ()  # HITL-approved commands the dispatcher runs after A2, before publish (dispatch Amendment 074)
 
     @property
     def lands_with_stack(self) -> bool:
@@ -156,6 +157,7 @@ class Manifest:
 
 MAX_CHECKS = 10
 CHECK_MAX_CHARS = 500
+MAX_GENERATE = 5  # dispatch Amendment 074: commands whose output A2's PR carries
 MAX_DELIVERABLES = 200
 DELIVERABLE_MAX_CHARS = 300
 
@@ -182,7 +184,7 @@ def _load_json(text: Any, label: str) -> dict:
 def parse_manifest(text: Any, expected_id: str) -> Manifest:
     data = _load_json(text, "mission.json")
     allowed = {"schema", "mission_id", "title", "roles", "build_scope", "max_rounds", "stack", "depends_on", "checks",
-               "deliverables", "branch"}
+               "deliverables", "branch", "generate"}
     _require(set(data) <= allowed, f"mission.json: unknown keys {sorted(set(data) - allowed)}")
     _require(data.get("schema") == MANIFEST_SCHEMA, f"mission.json: schema must be {MANIFEST_SCHEMA}")
     _require(data.get("mission_id") == expected_id, "mission.json: mission_id must match the branch and directory")
@@ -248,6 +250,15 @@ def parse_manifest(text: Any, expected_id: str) -> Manifest:
              and all(isinstance(c, str) and 0 < len(c) <= CHECK_MAX_CHARS and c.strip() and "\0" not in c for c in checks),
              f"mission.json: checks must list at most {MAX_CHECKS} commands of 1-{CHECK_MAX_CHARS} characters")
 
+    # dispatch Amendment 074: commands the dispatcher runs on A2's change, as the checks are run, whose output A2's PR
+    # carries. They are the plan's, so they are approved with it; what they change is held to build_scope.
+    generate = data.get("generate", [])
+    _require(isinstance(generate, list) and len(generate) <= MAX_GENERATE
+             and all(isinstance(c, str) and 0 < len(c) <= CHECK_MAX_CHARS and c.strip() and "\0" not in c
+                     for c in generate),
+             f"mission.json: generate must list at most {MAX_GENERATE} commands of 1-{CHECK_MAX_CHARS} characters")
+    _require(len(set(generate)) == len(generate), "mission.json: generate has duplicates")
+
     deliverables = data.get("deliverables", [])
     _require(isinstance(deliverables, list) and len(deliverables) <= MAX_DELIVERABLES,
              f"mission.json: deliverables must list at most {MAX_DELIVERABLES} paths")
@@ -260,7 +271,7 @@ def parse_manifest(text: Any, expected_id: str) -> Manifest:
              f"mission.json: branch must be a branch name of at most {TARGET_BRANCH_MAX_CHARS} characters, "
              f"not under {', '.join(r + '/' for r in RESERVED_BRANCH_ROOTS)}")
     return Manifest(expected_id, title, roles, tuple(scope), max_rounds, stack_id, stack_kind, tuple(deps), tuple(checks), landing,
-                    tuple(deliverables), branch)
+                    tuple(deliverables), branch, tuple(generate))
 
 
 def valid_target_branch(name: Any) -> bool:
@@ -463,6 +474,23 @@ def valid_model(runtime: Any, model: Any) -> bool:
     if runtime == "claude-code":
         return model in CLAUDE_CODE_MODELS
     return runtime == "cursor-cli" and isinstance(model, str) and bool(_CURSOR_MODEL_RE.fullmatch(model))
+
+
+# The model a seat runs when its plan names none (MISSION-DISPATCH-001 Amendment 076). A runtime started with no
+# ``--model`` uses its vendor's default, and for Anthropic that is the most expensive tier. Only ``claude-code`` is
+# listed: the other vendors control their own models.
+DEFAULT_MODELS = {"claude-code": "claude-haiku-5-5"}
+# The API model id behind each Claude Code alias (Amendment 078). A job must carry an id: the login readiness request
+# sends the job's model to the model API, which answers HTTP 404 to an alias only the CLI understands.
+CLAUDE_CODE_ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5",
+                       "fable": "claude-fable-5-1"}
+
+
+def effective_model(runtime: Any, model: Any) -> str:
+    """The model a job is started with: the one the plan names, else the runtime's cheapest default, else ``""``.
+    A Claude Code alias is replaced by its API model id."""
+    chosen = model or DEFAULT_MODELS.get(runtime, "")
+    return CLAUDE_CODE_ALIASES.get(chosen, chosen) if runtime == "claude-code" else chosen
 
 
 def is_literal_glob(pattern: str) -> bool:

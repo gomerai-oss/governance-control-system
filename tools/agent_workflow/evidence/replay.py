@@ -468,6 +468,7 @@ def _mission(pack: Path, manifest: Mapping, mission: str, git: _Git, chains: Map
         if history is not None:
             _rebuild(git, work, mission, plan, history, r)
         if checks != "none":
+            _generate(git, work, built, sandbox_mode, keep_home, timeout, probe, environ, r, report)
             _checks(git, work, mission, plan, built, checks, sandbox_mode, keep_home, timeout, probe, environ, r,
                     report, live, history)
     _transcripts(pack, work, stages, lanes, built, r)
@@ -704,9 +705,27 @@ def _stage(pack: Path, manifest: Mapping, git: _Git, work: Path, index: int, s: 
     head = heads[0]
     stored = next((x for x in manifest.get("stages") or [] if (x["role"], x["round"], x["run"]) ==
                    (s["role"], s["round"], s["run"]) and x.get("change")), None)
+    generate, generated, agent_head = s.get("generate"), None, head
+    if generate is not None:  # Amendment 074: A2's commit, then the generated files on top of it
+        parents = git.parents(head)
+        agent_head = parents[0] if len(parents) == 1 else None
+        if agent_head is None or git.parents(agent_head) != [base]:
+            r.add(name, DIVERGED, f"PR #{s['pr']} has a sealed dispatch.generate record, and its head {head[:12]} is "
+                                  f"not a generated commit on A2's commit on {base[:12]}")
+            return None
+        if (generate.get("inputs") or {}).get(summon.PATCH) != sealed_patch:
+            r.add(name, DIVERGED, f"the sealed dispatch.generate record for PR #{s['pr']} is not for the sealed A2 "
+                                  "change")
+            return None
+        gpath = _inside(pack, (stored.get("generated") or {}).get("path")) if stored else None
+        generated = gpath.read_bytes() if gpath is not None and gpath.is_file() else \
+            git.run(*summon.DIFF, agent_head, head, "--", binary=True)
+        if _sha256(generated) != (generate.get("outputs") or {}).get(summon.GENERATED):
+            r.add(name, DIVERGED, f"the generated files in the pack are not the ones sealed for PR #{s['pr']}")
+            return None
     path = _inside(pack, stored["change"].get("path")) if stored else None
     patch = path.read_bytes() if path is not None and path.is_file() else \
-        git.run(*summon.DIFF, base, head, "--", binary=True)
+        git.run(*summon.DIFF, base, agent_head, "--", binary=True)
     if _sha256(patch) != sealed_patch:
         r.add(name, DIVERGED, f"the change in the pack is not the one sealed for PR #{s['pr']} (SHA-256 "
                               f"{_sha256(patch)[:16]}..., sealed {str(sealed_patch)[:16]}...)")
@@ -734,18 +753,27 @@ def _stage(pack: Path, manifest: Mapping, git: _Git, work: Path, index: int, s: 
         text_patch = patch.decode("utf-8")
         if text_patch:
             checkout.apply(text_patch, genv)
+        agent_tree = checkout.write_tree(genv)
+        if generated:
+            checkout.apply(generated.decode("utf-8"), genv)
         changes, modes = dispatch._staged(checkout, base, genv)
         tree = checkout._git("write-tree", env=genv).strip()
     except (GitError, UnicodeDecodeError) as exc:
         r.add(name, DIVERGED, f"the sealed change does not apply to {base[:12]} as the dispatcher applies it: {exc}")
         return None
-    rebuilt = git.run("commit-tree", tree, "-p", base, stdin=b"epap replay\n")
-    parents = git.parents(head)
+    rebuilt = git.run("commit-tree", agent_tree, "-p", base, stdin=b"epap replay\n")
+    if generate is not None:
+        if agent_tree != git.tree(agent_head):
+            r.add(name, DIVERGED, f"the sealed A2 change applied to {base[:12]} does not rebuild A2's commit "
+                                  f"{agent_head[:12]} in PR #{s['pr']}")
+            return None
+        rebuilt = git.run("commit-tree", tree, "-p", rebuilt, stdin=b"epap replay: generated\n")
+    parents = git.parents(agent_head)
     if tree != git.tree(head) or parents != [base]:
         r.add(name, DIVERGED, f"the sealed change applied to {base[:12]} does not rebuild PR #{s['pr']}'s head "
                               f"{head[:12]}" + ("" if parents == [base] else f" (its parent is not {base[:12]})"))
         return None
-    message = git.run("log", "-1", "--format=%B", head)
+    message = git.run("log", "-1", "--format=%B", agent_head)
     problems, verdict = dispatch.check_changes(job, checkout.tree, changes, modes, message)
     instruction = dispatch.instruction_files(job, changes)
     refused = []
@@ -758,7 +786,10 @@ def _stage(pack: Path, manifest: Mapping, git: _Git, work: Path, index: int, s: 
         refused.append(f"the change is larger than {dispatch.PATCH_MAX_BYTES} bytes")
     r.add(name, REPRODUCED, f"PR #{s['pr']}: its sealed change, applied by the dispatcher's own code to the commit the "
                             f"sealed dispatch.collect record names ({base[:12]}), rebuilds its head {head[:12]} tree "
-                            "for tree, and that head is the commit the sealed dispatch.publish record names")
+                            "for tree, and that head is the commit the sealed dispatch.publish record names"
+                            + (f"; A2's own commit {agent_head[:12]} is rebuilt from the sealed A2 change, and the "
+                               "generated files on top of it are the ones the sealed dispatch.generate record names"
+                               if generate is not None else ""))
     gates = f"{name}: the dispatcher's gates"
     if problems or refused:
         r.add(gates, DIVERGED, "rerun on the rebuilt change, they refuse it: " + "; ".join(problems + refused))
@@ -769,7 +800,8 @@ def _stage(pack: Path, manifest: Mapping, git: _Git, work: Path, index: int, s: 
               + "; the secrets boundary's patterns find nothing (the run's own secret values are never in a pack)")
     return {"role": s["role"], "round": s["round"], "pr": s["pr"], "base": base, "head": head, "rebuilt": rebuilt,
             "verdict": verdict, "author": publish["actor"]["name"], "agent": job.agent, "runtime": job.runtime,
-            "run": s["run"], "checks": s["checks"], "spec": spec}
+            "run": s["run"], "checks": s["checks"], "spec": spec,
+            "generate": {"agent_head": agent_head, "record": generate} if generate is not None else None}
 
 
 def _router(git: _Git, mission: str, plan: _Plan, merges: List[dict], built: List[dict], by_id: Mapping[str, dict],
@@ -972,6 +1004,67 @@ def _checks(git: _Git, work: Path, mission: str, plan: _Plan, built: List[dict],
         else:
             r.add(name, REPRODUCED, "the approved plan names no checks")
         _landing_checks(git, work, b, landing, landed.get(b["pr"]), prefix, environ, timeout, r, note)
+
+
+def _generate(git: _Git, work: Path, built: List[dict], sandbox_mode: str, keep_home: bool, timeout: float, probe,
+              environ: Mapping[str, str], r: _Report, report: dict) -> None:
+    """Amendment 074: each A2 stage's generate commands, rerun in a sandbox on A2's own commit as the dispatcher ran
+    them (a copy with no git history, ``dispatch.check_argv``), and what they wrote compared with the generated files
+    the sealed ``dispatch.generate`` record names, byte for byte."""
+    from mission_dispatch import dispatch
+    stages = [b for b in built if b.get("generate")]
+    if not stages:
+        return
+    prefix, how = sandbox(sandbox_mode, work, keep_home, probe)
+    report["sandbox"] = how
+    env = {k: v for k, v in environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ")}
+    env.update(dispatch.CHECK_GIT_ENV)
+    (work / "tmp").mkdir(exist_ok=True)
+    env["TMPDIR"] = str((work / "tmp").resolve())
+    path = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    for b in stages:
+        name = f"generate: A2 round {b['round']}"
+        commands = list(b["spec"].generate)
+        if prefix is None:
+            r.add(name, NOT_REPLAYABLE, f"the generate commands run the repository's own code, and they are run only "
+                                        f"in a sandbox with no network: {how}")
+            continue
+        agent_head = b["generate"]["agent_head"]
+        tree = work / "generate" / f"r{b['round']}-{b['run']}"
+        git.run("worktree", "add", "-q", "--detach", str(tree), agent_head)
+        (tree / ".git").unlink()  # the dispatcher ran them with no git history
+        failed = []
+        for index, command in enumerate(commands, 1):
+            try:
+                done = subprocess.run([*prefix, *dispatch.check_argv(command, None, path)], cwd=str(tree), env=env,
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                                      timeout=timeout)
+                code, output = done.returncode, (done.stdout or "") + (done.stderr or "")
+            except subprocess.TimeoutExpired:
+                code, output = None, f"timed out after {int(timeout)} seconds"
+            if code != 0:
+                failed.append(f"{index}. `{command}`: exit {code}; last output: "
+                              + " ".join(output.split())[-OUTPUT_CHARS:])
+        if failed:
+            r.add(name, DIVERGED, "rerun on A2's commit with no network, a command fails that the dispatcher recorded "
+                                  "as passed: " + "; ".join(failed))
+            continue
+        index_env = {**git.env, "GIT_INDEX_FILE": str((work / "generate" / f"index-{b['round']}-{b['run']}").resolve())}
+        base_argv = ["git", "-c", "core.hooksPath=/dev/null", "--git-dir", str(git.repo), "--work-tree", str(tree)]
+        for args in (["read-tree", agent_head], ["add", "--all"]):
+            subprocess.run([*base_argv, *args], env=index_env, capture_output=True, check=True)
+        data = subprocess.run([*base_argv, "diff", "--cached", "--binary", "--no-renames", "--no-ext-diff",
+                               "--no-textconv", agent_head, "--"], env=index_env, capture_output=True, check=True).stdout
+        sealed = (b["generate"]["record"].get("outputs") or {}).get(summon.GENERATED)
+        if _sha256(data) == sealed:
+            r.add(name, REPRODUCED, f"rerun on A2's commit {agent_head[:12]} with no network, the {len(commands)} "
+                                    "command(s) write exactly the generated files the sealed dispatch.generate record "
+                                    "names")
+        else:
+            r.add(name, DIVERGED, f"rerun on A2's commit {agent_head[:12]} with no network, the commands write other "
+                                  f"files than the sealed ones (SHA-256 {_sha256(data)[:16]}..., sealed "
+                                  f"{str(sealed)[:16]}...); a command whose output is not the same on every run "
+                                  "cannot be reproduced")
 
 
 def _landing_head(git: _Git, landing: Mapping[int, dict]) -> Optional[str]:

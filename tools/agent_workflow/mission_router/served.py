@@ -20,6 +20,11 @@ repository alone.
     }
 
 Without ``served_repos`` the hub serves only itself, exactly as before. The hub always serves itself too.
+
+A repository the hub no longer serves may still hold commits its evidence records name. ``retired_served`` lists such
+repositories (``{"<owner>/<name>": {"default_branch": "main"}}``, MISSION-ROUTER-001 Amendment 033): the router, the clock, the seal and the
+agents never touch them, and only Evidence Verify clones them, read only, so that a commit recorded while they were
+served is still checked and never passed unchecked.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import sys
 from typing import Dict, Mapping, Optional, Tuple
 
 KEY = "served_repos"
+RETIRED_KEY = "retired_served"
 ROUTER_APP_KEY = "router_app"
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 _BOT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,38}\[bot\]")
@@ -41,7 +47,7 @@ OVERRIDES = frozenset({"default_branch", "landing_checks", "landing_path_check",
                        "policy_tables"})
 # The hub's own records of its own missions, which no served repository inherits.
 HUB_ONLY = ("tracking_issues", "per_leg_stacks", "l1_capture", "landing_checks", "landing_path_check",
-            "landing_branches", "lessons")
+            "landing_branches", "lessons", RETIRED_KEY)
 MAX_SERVED = 500  # an installation token names at most 500 repositories
 
 
@@ -71,6 +77,45 @@ def repos(config: Mapping) -> Tuple[str, ...]:
     if value:
         router_app(config)
     return tuple(sorted(value))
+
+
+def retired(config: Mapping) -> Tuple[str, ...]:
+    """The repositories the hub no longer serves but whose recorded commits Evidence Verify still checks, in a stable
+    order; ``()`` when none. Each is ``owner/name``, listed once, and not also served, with the ``default_branch`` its
+    landings merged into (and ``landing_branches``, if it had any)."""
+    value = config.get(RETIRED_KEY)
+    if value is None:
+        return ()
+    if not (isinstance(value, dict) and len(value) <= MAX_SERVED
+            and all(isinstance(n, str) and REPO_RE.fullmatch(n) for n in value)):
+        raise ServedError(f"config.json: {RETIRED_KEY} must map at most {MAX_SERVED} repositories (owner/name) to "
+                          "their branches")
+    for name, entry in value.items():
+        if not (isinstance(entry, dict) and set(entry) <= {"default_branch", "landing_branches"}):
+            raise ServedError(f"config.json: {RETIRED_KEY}[{name}] may set only default_branch and landing_branches")
+        _entry(name, entry)
+    if len({n.casefold() for n in value}) != len(value):
+        raise ServedError(f"config.json: {RETIRED_KEY} names a repository twice")
+    if {n.casefold() for n in value} & {n.casefold() for n in repos(config)}:
+        raise ServedError(f"config.json: {RETIRED_KEY} names a repository the hub still serves")
+    return tuple(sorted(value))
+
+
+def retired_branches(config: Mapping, repo: str) -> list:
+    """The branches a retired repository's landings merged into: its default branch and its ``landing_branches``."""
+    if repo not in retired(config):
+        raise ServedError(f"{repo} is not a repository this hub retired")
+    entry = config[RETIRED_KEY][repo]
+    return [entry["default_branch"], *(entry.get("landing_branches") or [])]
+
+
+def verify_repos(config: Mapping) -> Tuple[str, ...]:
+    """What Evidence Verify clones: the served repositories and the retired ones, under one owner (one App
+    installation token reaches one owner's repositories)."""
+    names = tuple(sorted({*repos(config), *retired(config)}))
+    if len({n.split("/", 1)[0].casefold() for n in names}) > 1:
+        raise ServedError(f"config.json: {KEY} and {RETIRED_KEY} must all have one owner: one App installation serves them")
+    return names
 
 
 def _entry(name: str, entry: object) -> None:
@@ -138,6 +183,8 @@ def main(argv=None) -> int:
 
     - ``list``: ``count``, ``owner`` and ``names`` (comma separated) of the repositories this hub serves, for an App
       token minted for exactly them;
+    - ``verify-list``: the same three outputs for the repositories Evidence Verify clones: the ones this hub serves and
+      the retired ones (``retired_served``), so a commit recorded while one was served is still checked;
     - ``target --repo R``: for a job's repository ("" or the hub's own: ``served=false``), ``served``, ``owner`` and
       ``name``, for a token minted for that one repository. A repository the hub does not serve is refused.
     """
@@ -145,12 +192,15 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m mission_router.served")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
+    sub.add_parser("verify-list")
     target = sub.add_parser("target")
     target.add_argument("--repo", default="")
     args = parser.parse_args(argv)
     config = load_config()
     names = repos(config)
-    if args.command == "list":
+    if args.command == "verify-list":
+        names = verify_repos(config)
+    if args.command in ("list", "verify-list"):
         _output("count", str(len(names)))
         _output("owner", names[0].split("/", 1)[0] if names else "")
         _output("names", ",".join(n.split("/", 1)[1] for n in names))

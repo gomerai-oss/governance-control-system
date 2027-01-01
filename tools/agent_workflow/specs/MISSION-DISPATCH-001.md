@@ -1309,6 +1309,118 @@ own. Part 1c of one pipeline serving many repositories.
 
 Vectors 314 to 319.
 
+**Amendment 074 (2026-12-09, with MISSION-ROUTER-001 Amendment 032, HITL direction: "yes, fix the root first. We do
+not work around problems. We determine the bug or flaw and fix it at the root."):** a plan may name commands the
+dispatcher runs on A2's change, so a mission can deliver files that only running code produces.
+- **The flaw it fixes:** no A2 runtime can run a command (Claude Code has no shell; Cursor's is read-only git, §3c), and
+  a plan had no step that runs one. A file the plan needs generated (a ledger built from a registry, a lock file) could
+  only be hand-written by A2, and a check comparing it with what the code generates then fails. A served repository's
+  mission stalled on exactly this.
+- **The plan names them:** `generate` in `mission.json` (MISSION-ROUTER-001 Amendment 032), up to 5 commands of up to
+  500 characters. HITL's approval of the plan binds them like the checks. They are given to A2's jobs only.
+- **A2 is told** in its task which commands run after it, that it cannot run them, and that it writes their code and
+  inputs, never their output.
+- **The generate job** (`python3 -m mission_dispatch generate`), between the agent job and publish, for an A2 job whose
+  plan names commands (every other job skips it):
+  - **Its own machine, no credential where the commands run.** The reader token is used only by the checkout action
+    (the commit A2 started from). A2's patch, the agent job's artifact, is data: applied with `git apply` to that
+    commit in a fresh clone. The tree, without its git history, is copied to a root-owned folder and handed to the
+    checks account (`mission-checks`). Each command runs there as that account, through `check_argv` (capped, an
+    empty environment), with its network closed as for the checks (§3h). Every process of the account is killed after
+    each command and before the tree is taken back.
+  - **A command that exits non-zero, times out or cannot run** refuses the run: nothing is published, and the report
+    names the command and its exit code.
+  - **What they wrote is copied back,** working files only: a `.git` anywhere, or anything that is not a regular file,
+    a directory or a link, refuses the run. Links are copied as links, and then refused by the mode check.
+  - **The whole change, A2's and the generated, passes the gates `collect` applies:** build_scope and modes
+    (`check_changes`), instruction files (the quarantine mode), the secrets boundary on names and added content, the
+    login values, and the 5 MB size cap.
+  - **It hands on** `generated.patch`, the generated part alone as a binary patch on top of A2's change, and
+    `generate.json`: the job, the base commit, the SHA-256 of A2's patch and of the generated patch, each command with
+    its exit code, and the generated paths.
+- **Publish** fails closed. For a job whose plan names commands it requires the generate job's output, and refuses it
+  unless its record is for this job, this base commit, exactly A2's patch (by SHA-256), exactly the plan's commands,
+  each passed, and exactly the patch beside it. Then:
+  - **A2's change is applied and checked alone,** as before.
+  - **The generated patch is applied on top and the whole change is checked again,** with the size cap.
+  - **The stage branch holds two commits:** A2's change with A2's message, then the generated files, with a message
+    naming the commands and the files and saying the agent did not write them. Both are committed as the agent's App.
+    The PR body lists the commands and the files under "Generated files".
+  - A3 reviews the stage like any other; the generated commit is in the history it reviews.
+- **Evidence:** the generate job keeps its own chain (`gh-<run>-<attempt>-generate-<lane>`). Its `dispatch.generate`
+  record (class write) holds A2's patch digest as its input (`change.patch`, the one the sealed `dispatch.collect`
+  record holds) and the digests of `generated.patch` and `generate.json` as its outputs. The sweep seals the chain
+  (`evidence-generate-*`). The busy-lane check counts the job.
+  - **Summon:** for a stage with a generate record, it proves A2's change from the base to the head's parent against
+    the collect record, and the generated files from the parent to the head against the generate record. It puts both
+    in the pack.
+  - **Replay:**
+    - **The rebuild:** A2's commit is rebuilt from the sealed A2 change, and the head from the sealed generated files
+      on top. Each tree must match.
+    - **The gates** run on the whole change.
+    - **The commands are rerun** on A2's commit in the sandbox, as the dispatcher ran them, and what they write must
+      be byte for byte the sealed generated files.
+    - **A command whose output differs from run to run** cannot be reproduced, so that stage diverges.
+- **Not yet:** the commands see the tree without its git history; a generator that reads git (a version from
+  `git describe`) needs a plan that gives it what it reads.
+
+Vectors 320 to 323.
+
+**Amendment 075 (2026-12-11, HITL direction: "Go on the fix"):** a served repository's jobs run that repository's own
+landing checks, never the hub's.
+- **The flaw it fixes:** four steps took `landing_checks` from the hub's own config, not from the job's: the landing
+  tree (`landing-tree`), the checks (`checks`), the baseline due check (`baseline-due`) and the baseline (`baseline`,
+  Amendment 052). `prepare` and `publish` already used the job's config (Amendment 072, with MISSION-ROUTER-001
+  Amendment 030), in which a served repository's `landing_checks` are its own and the hub's are left out (`HUB_ONLY`).
+  Found live on 2026-12-11 (a served repository's first mission, A3 round 1): the hub's three landing checks ran on a
+  served repository that has none of their files, failed, and were shown to A3, and the baseline ran them again. Publish
+  judged A3's PASS by the served repository's (none), so the mission landed. A served repository that names its own
+  landing checks would have had the hub's run instead, and its A3 PASS judged against results that were never made.
+- **The fix:** each of the four steps takes the job's config, by the rule `_place` already applied: the hub's for a
+  job in the hub (`repo` ""), the served repository's effective config for one it serves, and a refusal for any other
+  repository. `cmd_checks` also takes the quarantine and blast-radius modes from it; they are the hub's in both.
+
+Vector 324.
+
+**Amendment 076 (2026-12-26, HITL direction: "Cheapest model by default"; Anthropic models only):** a Claude Code
+seat whose plan names no model runs the cheapest model on the accepted list, never the vendor's default.
+- **The flaw it fixes:** Amendment 006 says that without a model "nothing changes", and a runtime started with no
+  `--model` uses its vendor's default. For Claude Code that default was the most expensive tier, and plans that named a
+  runtime and no model ran every seat on it (about $200 of almost all-Opus spend in the 30 days to 2026-12-26).
+- **The fix:** the model a job carries is `effective_model(runtime, model)` (`mission_router/model.py`): the model the
+  plan names, else `DEFAULT_MODELS[runtime]`, else none. `DEFAULT_MODELS` lists only `claude-code`, as `haiku`. The two
+  job builders (A2/A3 and the AR challenge) and the router's "starts it as" note use it, so the job, `--model`, the
+  failure records and the PR text all name the model that runs. Plans already approved or queued are not revised; they
+  are read as approved and only the model the dispatcher launches changes. A plan that names a model is unchanged.
+- **Not changed:** `cursor-cli` seats (Cursor and OpenAI control their own models), the manifest parser (a runtime may
+  still omit its model; WRITING-A-PLAN.md now requires one of new plans), and the evidence replay.
+
+Vector 325.
+
+**Amendment 078 (2027-01-01, corrects Amendment 076):** a Claude Code job carries an API model id, never a CLI alias.
+- **The flaw it fixes:** Amendment 076 made `haiku` the default. The login readiness request (§3i item 6e) sends the
+  job's model to the model API, which knows no `haiku` and answers HTTP 404, so under `"model_login": "enforce"` no
+  agent started. On 2026-12-26 this blocked all three missions of stack `ILRE-PARALLEL-001`. A plan naming any other alias
+  would have failed the same way. Vector 325 asserted the alias, so no test could fail.
+- **The fix:** `effective_model` replaces an alias with its id (`CLAUDE_CODE_ALIASES`) and the default is
+  `claude-haiku-5-5`. The job, `--model`, the readiness request and the records all name the same id.
+- **Not changed:** the names a plan may use, `cursor-cli` seats, and approved plans. Missions blocked by this need
+  `/mission retry`.
+
+Vector 327.
+
+**Amendment 077 (2026-12-26, with MISSION-ROUTER-001 Amendment 033, HITL direction: "Go ahead with option 1"):** the
+checker clones a repository the hub retired, so a record made while it was served is still checked.
+- **The flaw it fixes:** Evidence Verify failed on every run from 2026-12-09 (issue #1466): one record names a commit in
+  a repository the hub stopped serving that day, and with no clone the checker refuses it (Amendment 073).
+- **The fix:** the verify job lists the repositories to clone with `python3 -m mission_router.served verify-list` (served
+  and `retired_served`), and `evidence check --served-clone` accepts a retired repository with its `default_branch` and
+  `landing_branches`. The rule is unchanged: with no clone of a repository, the check fails.
+- **Not changed:** every other workflow still lists only the served repositories; no record is withdrawn.
+- **Needs HITL, once:** the reader App must still be installed on each retired repository, read only.
+
+Vector 326.
+
 Vector 194.
 
 ## 1. Purpose
@@ -3913,3 +4025,11 @@ merges). After 3 failures in a row the stage is recorded as `BLOCKED` for HITL r
 | 317 | A sealed landing in a served repository, with and without a way to read it; the mark of a hub's PR and a served repository's, with and without one | Confirmed there, attested as that repository's with the hub as builder; the run refused, unsealed; both marked there, the served one listed and held (Amendment 073) |
 | 318 | The checker over a served landing with a clone of the served repository; without one; with a clone not holding it | Passes; fails, "this check has no clone of it", for the record and the attestation; "GitHub never merged it" (Amendment 073) |
 | 319 | A served repository's evidence hold with GitHub Actions' and with the router App's `evidence-sealed`; a hub config setting `trusted_check_app`; the sweep and the scan's "scanned" there; summon with a record of the same mission in another repository | Held, then merged; refused; the router App's check counts, GitHub Actions' does not; left out of the pack (Amendment 073) |
+| 320 | An A2 job whose plan names a generate command writing a file in scope; one that changes nothing; one that deletes a file in scope; the evidence pack and the replay of such a stage | Two commits on the stage branch, A2's change then the generated file, the second saying the agent did not write it, the PR body listing commands and files; an empty second commit; the deletion published; both parts proven in the pack, the stage rebuilt and the commands' rerun matching the sealed files (Amendment 074) |
+| 321 | A replay where the generated commit holds bytes the commands do not write; a generate record for another A2 change; a generated commit with no generate record | Diverges at the rerun, "write other files than the sealed ones"; diverges at the stage, "not for the sealed A2 change"; diverges at the stage (Amendment 074) |
+| 322 | A generate command exiting non-zero; one writing outside build_scope; one making a link, a `.git` or a FIFO; one printing its environment with a token in the dispatcher's; one testing for `.git` | Refused naming the command and exit code, nothing handed on; refused, outside build_scope; each refused; no token in its output; no `.git` there (Amendment 074) |
+| 323 | Publish of a generate job with no output; with a record for another A2 patch, other commands, a failed command, another job, another base, or a patch not its digest; with a forged generated patch outside scope; a job with no commands given a folder; A2's task with and without commands; the generate step's record | Refused, nothing pushed; each refused, "not for this change and these commands"; refused by the second check; one commit, the folder ignored; the commands named only when there are some; `dispatch.generate`, A2's patch in, both files out, refusals recorded (Amendment 074) |
+| 324 | A served repository's A3 job whose repository names its own landing checks; one whose repository names none; the hub's own A3 job; a job naming a repository the hub does not serve, all with the hub naming landing checks | The landing tree, the checks, the baseline due check and the baseline each use the served repository's checks; none of them runs any, and no landing tree is built; each uses the hub's; refused, "not a repository this hub serves" (Amendment 075) |
+| 325 | A Claude Code seat whose plan names a model; one whose plan names none; a Cursor seat naming none | The job carries the named model; the job carries `claude-haiku-5-5` and the runtime gets `--model claude-haiku-5-5`; no model, as before (Amendment 076) |
+| 326 | The record that failed Evidence Verify: a commit in a retired repository, with its clone; without; a repository neither served nor retired | Passes; fails, "this check has no clone of it"; refused (Amendment 077) |
+| 327 | A Claude Code seat naming no model, or any accepted name including an alias | The job carries an API model id, never an alias (Amendment 078) |

@@ -368,10 +368,38 @@ class ModelTests(unittest.TestCase):
         m = manifest(models={"A2": "sonnet", "A3": "gpt-5.1"})
         (a2,), _ = plan(survey_for(AWAIT_A2, head="a" * 40, m=m))
         (a3,), _ = plan(survey_for(AWAIT_A3, head="b" * 40, review="b" * 40, m=m))
-        self.assertEqual((a2.model, a3.model), ("sonnet", "gpt-5.1"))
+        self.assertEqual((a2.model, a3.model), ("claude-sonnet-5-5", "gpt-5.1"))
         self.assertEqual(Job.from_dict(json.loads(json.dumps(job_matrix([a2])))["job"][0]), a2)
         (default,), _ = plan(survey_for(AWAIT_A2, head="a" * 40))
-        self.assertEqual(default.model, "")
+        self.assertEqual(default.model, "claude-haiku-5-5")  # Amendment 076: no model named, claude-code runs the cheapest
+
+    def test_v325_a_claude_code_seat_with_no_model_runs_the_cheapest(self):
+        """Vector 325 (Amendment 076): the plan's model wins; with none, claude-code gets Haiku; other runtimes unchanged."""
+        from mission_router.model import DEFAULT_MODELS, effective_model, valid_model
+        self.assertEqual(effective_model("claude-code", None), "claude-haiku-5-5")
+        self.assertEqual(effective_model("claude-code", ""), "claude-haiku-5-5")
+        self.assertEqual(effective_model("claude-code", "claude-sonnet-5-5"), "claude-sonnet-5-5")
+        self.assertEqual(effective_model("cursor-cli", None), "")
+        self.assertEqual(effective_model(None, None), "")
+        self.assertTrue(valid_model("claude-code", DEFAULT_MODELS["claude-code"]))  # the job description accepts it
+        m = manifest(models={"A2": "claude-sonnet-5-5"})
+        (a2,), _ = plan(survey_for(AWAIT_A2, head="a" * 40, m=m))
+        self.assertEqual(a2.model, "claude-sonnet-5-5")
+        (plain,), _ = plan(survey_for(AWAIT_A2, head="a" * 40))
+        self.assertEqual(Job.from_dict(json.loads(json.dumps(job_matrix([plain])))["job"][0]).model, "claude-haiku-5-5")
+        self.assertEqual(argv_for(CLAUDE_CODE, Path("/tmp/ws"), "do it", Path("/home/runner"), model=plain.model)[-3:],
+                         ["--model", "claude-haiku-5-5", "do it"])
+
+    def test_v327_a_claude_code_job_always_carries_an_api_model_id(self):
+        """Vector 327 (Amendment 078): the readiness request sends the job's model to the model API, which refuses a
+        CLI alias with HTTP 404. No plan, named or not, may put an alias on a job."""
+        from mission_router.model import CLAUDE_CODE_ALIASES, CLAUDE_CODE_MODELS, valid_model
+        for named in (None, *CLAUDE_CODE_MODELS):
+            with self.subTest(named=named):
+                (job,), _ = plan(survey_for(AWAIT_A2, head="a" * 40, m=manifest(models={"A2": named} if named else {})))
+                self.assertTrue(job.model.startswith("claude-"), job.model)
+                self.assertNotIn(job.model, CLAUDE_CODE_ALIASES)
+                self.assertTrue(valid_model("claude-code", job.model))
 
     def test_runtime_gets_model_only_when_the_plan_names_one(self):
         root = Path("/tmp/ws")
@@ -386,9 +414,11 @@ class ModelTests(unittest.TestCase):
 
     def test_reports_name_the_model(self):
         (job,), _ = plan(survey_for(AWAIT_A2, head="a" * 40, m=manifest(models={"A2": "sonnet"})))
-        self.assertIn("runtime `claude-code`, model `sonnet`", failure_comment(job, "x", ""))
+        self.assertIn("runtime `claude-code`, model `claude-sonnet-5-5`", failure_comment(job, "x", ""))
         (plain,), _ = plan(survey_for(AWAIT_A2, head="a" * 40))
-        self.assertNotIn("model", failure_comment(plain, "x", "").split("from")[0])
+        self.assertIn("runtime `claude-code`, model `claude-haiku-5-5`", failure_comment(plain, "x", ""))  # Amendment 076
+        bare = Job(MID, "A3", 1, "a3", A3B, "cursor-cli", "a" * 40, ("tools/demo/**",), "t")  # no model, no default
+        self.assertNotIn("model", failure_comment(bare, "x", "").split("from")[0])
 
 
 class BusyTests(unittest.TestCase):
@@ -2397,9 +2427,10 @@ class QuarantineWorkflowTests(unittest.TestCase):
         publish_job = text.split("\n  publish:\n", 1)[1].split("\n  report:\n", 1)[0]
         report_job = text.split("\n  report:\n", 1)[1].split("\n  land:\n", 1)[0]
         self.assertIn("name: checks-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}", publish_job)
-        self.assertIn('--checks "$RUNNER_TEMP/checks" --refusal "$RUNNER_TEMP/refusal/refusal.txt"', publish_job)
+        self.assertIn('--checks "$RUNNER_TEMP/checks" --generated "$RUNNER_TEMP/generated" '
+                      '--refusal "$RUNNER_TEMP/refusal/refusal.txt"', publish_job)  # Amendment 074
         self.assertIn('collect --root "$JOB_ROOT" --out "$RUNNER_TEMP/out"\n          --refusal "$RUNNER_TEMP/refusal/refusal.txt"', text)
-        for step in ("collect", "publish"):
+        for step in ("collect", "generate", "publish"):
             self.assertIn(f"name: refusal-{step}-${{{{ matrix.job.mission_id }}}}", text)
             self.assertIn(f'--refusal "$RUNNER_TEMP/refusal-{step}/refusal.txt"', report_job)
 

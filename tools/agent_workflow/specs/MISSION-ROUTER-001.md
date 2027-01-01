@@ -362,6 +362,30 @@ the repositories its job touches.
   lands there), then the Core and GCS sync with the hub-mode README (part 4).
 
 Vectors 154 to 156.
+
+**Amendment 032 (2026-12-09, with MISSION-DISPATCH-001 Amendment 074, HITL direction: "yes, fix the root first. We do
+not work around problems. We determine the bug or flaw and fix it at the root."):** a plan may name `generate`
+commands (§4). The router validates them with the plan and HITL's approval binds them; the dispatcher runs them on
+A2's change and commits what they wrote as a second commit on A2's stage branch. The router's gate is unchanged: every
+path of the stage, generated or not, must be inside `build_scope`.
+
+Vector 157.
+
+**Amendment 033 (2026-12-26, with MISSION-DISPATCH-001 Amendment 077, HITL direction: "Go ahead with option 1"):** a
+repository the hub no longer serves stays in what Evidence Verify clones, and in nothing else.
+- **The flaw it fixes:** when the hub stopped serving a repository (2026-12-09, governance #1465), `served_repos` no longer
+  named it, so the checker had no clone of it. One record the hub wrote while it served it (`gh-47365879121-1-router/0`,
+  2026-12-04) names a commit there, and a commit is never passed unchecked (MISSION-DISPATCH-001 Amendment 073). Every Evidence
+  Verify run since has failed on that one record out of 5,746.
+- **The fix:** `config.json` `retired_served` maps each such repository (`owner/name`) to its `default_branch` (and
+  `landing_branches`, if it had any). `python3 -m mission_router.served verify-list` prints the served and the retired
+  repositories together, under one owner, for Evidence Verify's reader token and clones. `list` is unchanged, so the
+  router, the clock, the seal and the agents never sweep, token or act in a retired repository, and a served
+  repository's effective config does not carry the list. A repository may not be both served and retired.
+- **Not changed:** the checker's rule (no clone, no pass), and the record itself, which stays in the store: it is
+  genuine, and a record is withdrawn only by HITL (MISSION-DISPATCH-001 §3m item 4).
+
+Vector 158.
 **Amendment 009 (2026-10-25, HITL direction, HITL-approved pipeline patch):** the capacity queue is removed
 (Amendment 007 is superseded in full). No timer is consulted: jobs start in approval order, and a run whose
 runtime is out of compute is an ordinary failure, counting toward the 3 failures that block a stage for HITL
@@ -550,6 +574,10 @@ Because only passed missions reach a landing branch, a downstream mission only e
   A2 creates or changes. Before approval the router refuses a plan in which any of them is outside `build_scope` or
   SPEC-002 `AUTHORITY`, since no A2 PR could ever deliver it. It does not require A2 to deliver them; that comparison
   is A3's.
+- `generate` (optional, Amendment 032): up to 5 shell commands of up to 500 characters each, no duplicates. The
+  dispatcher runs them, isolated and with no credential, on A2's change before it is published, and commits what they
+  wrote on top of it (MISSION-DISPATCH-001 Amendment 074). For files only running code produces; A2 writes their code
+  and inputs, never their output.
 - `branch` (optional, Amendment 008): where the mission's work finally merges, instead of `main`. It must be listed
   in `config.json` `landing_branches`, which only a HITL-merged pipeline patch can change; a plan naming any other
   branch is refused. It must already exist: until HITL creates it, with its protection, the plan waits and the router
@@ -1094,3 +1122,5 @@ The router enforces everything it can see. These settings live in GitHub and onl
 | 154 | `served list` with two served repositories, with none; `served target` for the hub, empty, a served repository, one not served; two owners | Their owner and names; count 0; the hub, not served; the served one; refused; refused, "one owner" (Amendment 031) |
 | 155 | A grants row naming the job's repository, the served ones, the evidence store; one naming a matrix value, an input, a bare name, the owner | Each read; each refused as malformed (Amendment 031) |
 | 156 | Every router App token step; every reader App token step; every agent App token step | Only in `mission-router`, naming the job's or the served repositories, checking out only the hub's tooling; read only, in an environment; naming the job's repository and its owner (Amendment 031) |
+| 157 | A plan with no `generate`, with one command; with a non-list, 6 commands, an empty or blank command, a non-string, a NUL, 501 characters, a duplicate; an A3 job description carrying commands | Read as none, as that command; each refused; refused (Amendment 032) |
+| 158 | `retired_served` with one repository; none; a list not a map, a name not owner/name, no default branch, an unknown setting, a served repository, another owner; `list` and `verify-list` | The verifier's list holds served and retired, `list` only served, and a served repository's config neither; each bad config refused (Amendment 033) |

@@ -228,6 +228,8 @@ A `mission.json`:
 - **A stronger check:** run the AR on a different vendor's model from the one that helped you write the plan.
 - **Optional fields:**
   - `checks`: commands A3's review must see pass;
+  - `generate`: commands run on A2's change before it is published, for files only running code can produce (A2
+    cannot run commands); what they write is committed on top of A2's change and must be inside `build_scope`;
   - `deliverables`: the exact files the plan says A2 creates or changes, checked before approval;
   - `max_rounds`: the most build-and-review rounds, 5 unless set, 10 at most.
 

@@ -42,8 +42,9 @@ from evidence import verify
 
 SCHEMA = "evidence-pack-v1"
 PATCH = "change.patch"
+GENERATED = "generated.patch"  # Amendment 074: the generate job's output, sealed as dispatch.generate's
 DIFF = ("diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv")
-_LANE = re.compile(r"gh-(\d+)-(\d+)-(agent|publish|report|checks|baseline)-(M-[A-Z0-9-]+)-(A2|A3|AR)-r(\d+)")
+_LANE = re.compile(r"gh-(\d+)-(\d+)-(agent|generate|publish|report|checks|baseline)-(M-[A-Z0-9-]+)-(A2|A3|AR)-r(\d+)")
 _STAGE = re.compile(r"mission/(M-[A-Z0-9-]+)/(?:a1|(a2|a3|ar)-r([1-9][0-9]*))")
 _LANDING_AT = re.compile(r"^landing check \d+ on \S+ at ([0-9a-f]{12}): exit ")
 _APPROVE = re.compile(r"/mission approve ([0-9a-f]{40})(?: \(carried to ([0-9a-f]{12}))?")
@@ -100,11 +101,13 @@ def _stages(chains: Mapping[str, List[dict]]) -> List[dict]:
                         if r["action"] == "dispatch.publish" and r["result"] == "done" and r["subject"]["pr"]), None)
         collect = next((r for r in chains.get(jobs.get("agent", ""), [])
                         if r["action"] == "dispatch.collect" and r["result"] == "done"), None)
+        generate = next((r for r in chains.get(jobs.get("generate", ""), [])  # Amendment 074
+                         if r["action"] == "dispatch.generate" and r["result"] == "done"), None)
         checks = [r for job in ("checks", "baseline") for r in chains.get(jobs.get(job, ""), [])
                   if r["action"] in ("checks.check", "checks.environment")]
         stages.append({"role": role, "round": rnd, "run": f"gh-{run}-{attempt}", "chains": sorted(jobs.values()),
                        "pr": publish["subject"]["pr"] if publish else None, "publish": publish, "collect": collect,
-                       "checks": checks})
+                       "generate": generate, "checks": checks})
     return stages
 
 
@@ -283,9 +286,30 @@ def _stage_entry(s: dict, git: Path, out: Path, snapshot: Mapping[int, Optional[
         if full and _sha256(full.encode()) == (rec.get("inputs") or {}).get("head"):
             needed.add(full)
     sealed_patch = (collect or {}).get("outputs", {}).get(PATCH)
-    if entry["base"] and head and sealed_patch:
+    generate = s.get("generate")
+    agent_head = head
+    if generate is not None and head:  # Amendment 074: A2's commit, then the generated files on top
+        entry["generated"] = None
+        agent_head = _commit(git, f"{head}^1")
+        if agent_head is None or _commit(git, f"{agent_head}^1") != entry["base"]:
+            entry["problems"].append("the PR's head is not a generated commit on A2's commit on the base")
+            agent_head = None
+        elif (generate.get("inputs") or {}).get(PATCH) != sealed_patch:
+            entry["problems"].append("the sealed dispatch.generate record is not for the sealed A2 change")
+        else:
+            data = _git(git, *DIFF, agent_head, head, "--", binary=True)
+            rel = f"changes/{s['role']}-r{s['round']}-{s['run']}/{GENERATED}"
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            (out / rel).write_bytes(data)
+            want = (generate.get("outputs") or {}).get(GENERATED)
+            proven = _sha256(data) == want
+            entry["generated"] = {"path": rel, "sha256": _sha256(data), "sealed_sha256": want, "proven": proven,
+                                  "agent_head": agent_head}
+            if not proven:
+                entry["problems"].append("the generated files regenerated from git do not match the sealed digest")
+    if entry["base"] and agent_head and sealed_patch:
         try:
-            data = _git(git, *DIFF, entry["base"], head, "--", binary=True)
+            data = _git(git, *DIFF, entry["base"], agent_head, "--", binary=True)
         except EvidenceError as exc:
             entry["problems"].append(f"the change could not be regenerated: {exc}")
         else:
@@ -346,6 +370,9 @@ def readme(manifest: Mapping) -> str:
              "- `evidence/packs/`: the mission's landing attestations (in-toto Statement v1, SLSA Provenance v1, DSSE).",
              "- `changes/<stage>/change.patch`: each agent stage's change, regenerated from git and compared with the "
              "SHA-256 its sealed `dispatch.collect` record holds.",
+             "- `changes/<stage>/generated.patch`: for a stage whose plan names generate commands, the files they "
+             "wrote (the PR head's last commit), compared with the SHA-256 its sealed `dispatch.generate` record holds; "
+             "`change.patch` is then A2's own commit (MISSION-DISPATCH-001 Amendment 074).",
              "- `repo.bundle`: the commits this pack names, with their history (`git clone repo.bundle`).",
              "- `github/`: the PRs as GitHub showed them when the pack was summoned. Not sealed.",
              "- `manifest.json`: this pack's index, with the SHA-256 of every file.", "",

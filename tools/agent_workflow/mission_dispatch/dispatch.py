@@ -33,6 +33,7 @@ Nothing here merges, touches the default branch, or force-pushes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -60,6 +61,7 @@ from mission_router.model import (
     JSON_MAX_CHARS,
     MAX_AGENT_ATTEMPTS,
     MAX_CHECKS,
+    MAX_GENERATE,
     MAX_FINDINGS,
     MISSION_ID_RE,
     SHA_RE,
@@ -80,6 +82,7 @@ from mission_router.model import (
     parse_verdict,
     stack_branch,
     stage_branch,
+    effective_model,
     valid_model,
     validate_scope_glob,
     verdict_path,
@@ -180,6 +183,7 @@ class Job:
     model: str = ""  # the plan's model for this role, or "" for the runtime's default (Amendment 006)
     notes: str = ""  # A2/A3: HITL's `/mission note`s on the tracking issue, rendered (Amendment 025)
     repo: str = ""  # the repository the mission lives in, when the hub serves it; "" is the hub (router Amendment 030)
+    generate: Tuple[str, ...] = ()  # A2 only: the plan's commands run on its change before publish (Amendment 074)
 
     @property
     def key(self) -> str:
@@ -193,6 +197,7 @@ class Job:
         data = asdict(self)
         data["build_scope"] = list(self.build_scope)
         data["checks"] = list(self.checks)
+        data["generate"] = list(self.generate)
         return data
 
     @classmethod
@@ -200,7 +205,7 @@ class Job:
         """Rebuild a job handed between workflow jobs, refusing anything plan() could not have made."""
         if not isinstance(data, dict) or set(data) != set(cls.__dataclass_fields__):
             raise DispatchError("the job description is malformed")
-        scope, checks = data["build_scope"], data["checks"]
+        scope, checks, generate = data["build_scope"], data["checks"], data["generate"]
         ok = (isinstance(data["mission_id"], str) and MISSION_ID_RE.fullmatch(data["mission_id"])
               and data["role"] in ROLES
               and isinstance(data["round"], int) and not isinstance(data["round"], bool) and 1 <= data["round"] <= 99
@@ -219,7 +224,11 @@ class Job:
               and (data["model"] == "" or valid_model(data["runtime"], data["model"]))
               and isinstance(data["notes"], str) and len(data["notes"]) <= NOTES_MAX_CHARS
               and (data["notes"] == "" or data["role"] in ("A2", "A3"))
-              and _repo_ok(data["repo"]))
+              and _repo_ok(data["repo"])
+              and isinstance(generate, list) and len(generate) <= MAX_GENERATE and len(set(generate)) == len(generate)
+              and all(isinstance(c, str) and 0 < len(c) <= CHECK_MAX_CHARS and c.strip() and "\0" not in c
+                      for c in generate)
+              and (not generate or data["role"] == "A2"))
         if not ok:
             raise DispatchError("the job description is malformed")
         try:
@@ -227,7 +236,7 @@ class Job:
                 validate_scope_glob(glob)
         except MissionInputError as exc:
             raise DispatchError(f"the job description is malformed: {exc}") from None
-        return cls(**{**data, "build_scope": tuple(scope), "checks": tuple(checks)})
+        return cls(**{**data, "build_scope": tuple(scope), "checks": tuple(checks), "generate": tuple(generate)})
 
 
 def _repo_ok(value: object) -> bool:
@@ -371,8 +380,8 @@ def _wanted(ctx: object) -> Optional[Tuple[str, str]]:
     return None
 
 
-LANE_JOBS = ("checks", "agent", "publish", "report")
-_LANE_NAME_RE = re.compile(r"^(checks|agent|publish|report) ([A-Z0-9][A-Z0-9-]{2,63}) (A2|A3|AR) r([1-9][0-9]?)$")
+LANE_JOBS = ("checks", "agent", "generate", "publish", "report")  # generate: Amendment 074
+_LANE_NAME_RE = re.compile(r"^(checks|agent|generate|publish|report) ([A-Z0-9][A-Z0-9-]{2,63}) (A2|A3|AR) r([1-9][0-9]?)$")
 
 
 def busy_lanes(other_runs: Sequence[Sequence[dict]]) -> Tuple[set, bool]:
@@ -456,8 +465,9 @@ def _plan_one(mid: str, ctx: object, survey: Survey, busy: set) -> Tuple[Optiona
                tuple(manifest.build_scope), manifest.title, tuple(manifest.checks),
                getattr(ctx, "landing", survey.default_branch),
                survey.feedback(mid, role, state.round)[:FEEDBACK_MAX_CHARS],
-               (state.build_sha or base) if role == "A3" else "", assignment.model or "",
-               survey.notes(mid)[:NOTES_MAX_CHARS], survey.repo), None
+               (state.build_sha or base) if role == "A3" else "", effective_model(assignment.runtime, assignment.model),
+               survey.notes(mid)[:NOTES_MAX_CHARS], survey.repo,
+               tuple(manifest.generate) if role == "A2" else ()), None
 
 
 def plan_challenges(survey: Survey, busy: set) -> Tuple[List[Job], List[str]]:
@@ -497,7 +507,7 @@ def _plan_challenge(mid: str, due: object, survey: Survey, busy: set) -> Tuple[O
                       "PR to start it again) or the plan PR could not be read")
     return Job(mid, CHALLENGE_ROLE, n, assignment.agent, login, assignment.runtime, due.plan_head,
                tuple(manifest.build_scope), manifest.title, (), challenge_mod.plan_branch(mid),
-               survey.feedback(mid, CHALLENGE_ROLE, n)[:FEEDBACK_MAX_CHARS], "", assignment.model or "", "",
+               survey.feedback(mid, CHALLENGE_ROLE, n)[:FEEDBACK_MAX_CHARS], "", effective_model(assignment.runtime, assignment.model), "",
                survey.repo), None
 
 
@@ -700,6 +710,11 @@ def task_text(job: Job, default_branch: str, a2_notes: bool = False, findings: s
                 "checkout. The dispatcher deletes each listed file before it checks your change; a listed path that is "
                 "not an existing regular file inside build_scope makes it refuse the whole run. Never empty a file the "
                 "plan says to delete: list it.", "",
+                *(["The plan names commands the dispatcher runs after you, on your change, before it is published "
+                   "(you cannot run them yourself):", *(f"  - `{quarantine.inline(c, 500)}`" for c in job.generate),
+                   "Write the code and inputs they need; do not write their output by hand. What they write is "
+                   "committed separately, on top of your change, and checked against build_scope like your own "
+                   "files; if one fails, nothing is published.", ""] if job.generate else []),
                 "If something outside your control keeps you from completing part of the plan (a blocker: for example "
                 "a file, credential or decision the plan needs and you do not have), do not stop: complete everything "
                 "else, and record each blocker as described below. If a blocker leaves nothing of the plan you can "
@@ -1229,7 +1244,7 @@ def pr_title(job: Job, verdict: Optional[str]) -> str:
 
 
 def pr_body(job: Job, message: str, run_url: str, steering: Optional[Sequence[quarantine.Hit]] = None,
-            checks: str = "", substrate_declared: Optional[str] = None) -> str:
+            checks: str = "", substrate_declared: Optional[str] = None, generated: Optional[Mapping] = None) -> str:
     """The stage PR body. The agent's message passes the quarantine for GitHub (§3j item 1); for A2 the steering
     lines of its change are listed for HITL (§3j item 4). A repository with a substrate declaration says so in every
     stage PR (§3h item 6)."""
@@ -1240,6 +1255,14 @@ def pr_body(job: Job, message: str, run_url: str, steering: Optional[Sequence[qu
         scan = ("### Steering scan of the change\n\n" + ("\n".join(quarantine.machine_note(steering, github=True))
                 if steering else "No added line looks written to steer the reviewer (a heuristic, not a clearance).\n")
                 + "\n")
+    if generated is not None:  # Amendment 074
+        files = generated.get("paths") or []
+        scan += ("### Generated files\n\nThe last commit was not written by the agent: the plan's generate commands "
+                 "wrote it, run by the dispatcher on A2's change with no credential and no network "
+                 "(MISSION-DISPATCH-001 Amendment 074).\n\n"
+                 + "".join(f"- `{quarantine.inline(c, 300)}`\n" for c in job.generate)
+                 + f"\n{len(files)} file(s): " + (", ".join(f"`{quarantine.inline(p, 200)}`" for p in files[:50])
+                                                   + (" …" if len(files) > 50 else "") if files else "none") + "\n\n")
     return (f"{text}\n{scan}{checks}---\n"
             f"Mission `{job.mission_id}`, {job.role} round {job.round}, from `{job.base_sha}`.\n\n"
             f"Opened by the Mission Agent workflow for agent `{job.agent}` (`{job.login}`), {_runs_as(job)}"
@@ -1751,11 +1774,14 @@ def publish(job: Job, survey: Survey, artifact: Path, root: Path, clone_url: str
             agent_token: str, agent_login: str, environ: Mapping[str, str],
             create_pull: Callable[[str, str, str, str], dict], run_url: str = "", checks_dir: Optional[Path] = None,
             quarantine_mode: str = quarantine.OBSERVE, log: Callable[[str], None] = _stderr,
-            substrate_declared: Optional[str] = None, landing_checks: Sequence[str] = ()) -> dict:
+            substrate_declared: Optional[str] = None, landing_checks: Sequence[str] = (),
+            generated_dir: Optional[Path] = None) -> dict:
     """Re-check everything on a fresh clone, then push the stage branch and open the PR as the agent.
 
     Everything from the agent job (the patch, the message) is data: it is applied with
-    ``git apply`` and checked again here, never run.
+    ``git apply`` and checked again here, never run. For a plan with ``generate`` commands (Amendment 074) the
+    generate job's patch is applied on top, the whole change is checked again, and the stage branch holds two
+    commits: A2's change, then the generated files.
     """
     if agent_login != job.login:
         raise DispatchError(f"the publishing token belongs to {agent_login}, not {job.login}")
@@ -1764,12 +1790,8 @@ def publish(job: Job, survey: Survey, artifact: Path, root: Path, clone_url: str
         return {"status": "skipped", "reason": reason}
     if survey.branch_head(job.branch) is not None:
         return {"status": "skipped", "reason": f"{job.branch} already exists; not overwriting it"}
-    patch_path = artifact / PATCH_FILE
-    if patch_path.is_symlink() or not patch_path.is_file() or patch_path.stat().st_size > PATCH_MAX_BYTES:
-        raise DispatchError("the agent job left no usable patch")
-    patch = patch_path.read_text(encoding="utf-8")
-    message_path = artifact / MESSAGE_OUT
-    raw = b"" if message_path.is_symlink() or not message_path.is_file() else message_path.read_bytes()
+    patch, raw = artifact_change(artifact)
+    generated = generated_change(job, generated_dir, patch)
 
     checkout = Checkout(root)
     git = git_env(environ)
@@ -1783,6 +1805,20 @@ def publish(job: Job, survey: Survey, artifact: Path, root: Path, clone_url: str
     problems, verdict = check_changes(job, checkout.tree, changes, modes, read_message(raw, job, None))
     if problems:
         raise DispatchError("; ".join(problems))
+    agent_tree = None
+    if generated is not None:  # Amendment 074: A2's change alone passed; now the whole change must
+        try:
+            agent_tree = checkout.write_tree(git)
+            if generated["patch"]:
+                checkout.apply(generated["patch"], git)
+            changes, modes = _staged(checkout, job.base_sha, git)
+        except GitError as exc:
+            raise DispatchError(f"the generated files do not apply to A2's change: {exc}") from None
+        problems, _ = check_changes(job, checkout.tree, changes, modes, read_message(raw, job, None))
+        if problems:
+            raise DispatchError("with the generated files: " + "; ".join(problems))
+        if len(checkout.staged_patch(job.base_sha, git).encode("utf-8")) > PATCH_MAX_BYTES:
+            raise DispatchError(f"the change with its generated files is larger than {PATCH_MAX_BYTES} bytes")
     enforce_or_log(instruction_files(job, changes), quarantine_mode, log)
     if verdict == "PASS":  # §3j item 3; FAIL and BLOCKED are published as before (vector 69)
         failed = check_failures(job, checks_dir)
@@ -1802,14 +1838,20 @@ def publish(job: Job, survey: Survey, artifact: Path, root: Path, clone_url: str
             steering = quarantine.scan_change(added_lines(checkout, job.base_sha, git))
         # §3j item 7: what git and GitHub keep is the neutralised message; the PR body quarantines it separately.
         committed = quarantine.commit_message(job.mission_id, job.role, job.round, job.agent, message)
-        commit = checkout.commit(committed, git, allow_empty=not changes)
+        if generated is None:
+            commit = checkout.commit(committed, git, allow_empty=not changes)
+        else:  # two commits, so A3 and the evidence see which part the agent wrote (Amendment 074)
+            first = checkout.commit_tree(agent_tree, job.base_sha, committed, git)
+            commit = checkout.commit_tree(checkout.write_tree(git), first, generate_message(job, generated["paths"]),
+                                          git)
+            checkout.set_head(commit, git)
         checkout.push(job.branch, git_env(environ, agent_token))
     except GitError as exc:
         raise DispatchError(f"publishing failed: {exc}") from None
     pr = create_pull(job.branch, base, pr_title(job, verdict),
                      pr_body(job, message, run_url, steering,
                              checks_summary(job, checks_dir, landing_checks) if job.role == "A3" else "",
-                             substrate_declared))
+                             substrate_declared, generated))
     return {"status": "published", "commit": commit, "base": base, "verdict": verdict or "",
             "pr_number": int(pr.get("number") or 0), "pr_url": str(pr.get("html_url") or "")}
 
@@ -1913,6 +1955,197 @@ def _report_lines(results: Sequence[dict], shown: Sequence[str], prefix: str) ->
         lines += [f"## {prefix}{r['index']}. {status} (exit {r['exit_code']}, recorded by the dispatcher)", "",
                   "```", r["command"], "```", "", "Last output:", "", output]
     return lines
+
+
+# ------------------------------------------------------------------ generate (Amendment 074)
+GENERATED_FILE, GENERATE_JSON = "generated.patch", "generate.json"
+
+
+def generate(job: Job, artifact: Path, source: Path, root: Path, work: Path, out_dir: Path,
+             environ: Mapping[str, str], timeout: float = CHECK_TIMEOUT, run_as: Optional[str] = None,
+             quarantine_mode: str = quarantine.OBSERVE, log: Callable[[str], None] = _stderr) -> dict:
+    """Amendment 074: run the plan's ``generate`` commands on A2's change and hand on what they wrote.
+
+    A2's patch (the agent job's artifact, data only) is applied to ``job.base_sha`` in a fresh clone of ``source`` (a
+    local checkout). The tree, with no git history, is copied to ``work``, where each command runs as the checks
+    account (``run_as``): no credential, an empty environment, the network closed by the caller. A command that exits
+    non-zero refuses the run. The working files are copied back (a ``.git`` or any file that is not a regular file,
+    directory or symbolic link refuses it), and the whole change, A2's and the generated, goes through the same gates
+    as ``collect``: scope, modes, instruction files, the secrets boundary and the size cap. What is handed to publish
+    is the generated part alone, as a patch on top of A2's change, with a record binding the two by SHA-256."""
+    if job.role != "A2" or not job.generate:
+        raise DispatchError("this job declares no generate commands")
+    patch, raw = artifact_change(artifact)
+    checkout = Checkout(root)
+    git = git_env(environ)
+    try:
+        checkout.prepare(str(source), job.branch, job.base_sha, author(job), git)
+        if patch:
+            checkout.apply(patch, git)
+        built = checkout.write_tree(git)
+    except GitError as exc:
+        raise DispatchError(f"the agent's patch does not apply to {job.base_sha}: {exc}") from None
+    _hand_tree(checkout.tree, work, run_as)
+    results, _ = _run_commands(job.generate, work, environ, timeout, run_as,
+                               f"generate command {{index}} on A2's change from `{job.base_sha}`")
+    _take_tree(work, run_as)
+    record = {"job": job.key, "commit": job.base_sha, "agent_patch": _sha256_text(patch),
+              "results": [{k: r[k] for k in ("index", "command", "exit_code", "passed")} for r in results]}
+    _results_dir(out_dir)
+    failed = [r for r in results if not r["passed"]]
+    if failed:
+        _write_result(out_dir / GENERATE_JSON, json.dumps(record, indent=2, sort_keys=True) + "\n")
+        first = failed[0]
+        raise DispatchError(f"generate command {first['index']} (`{quarantine.inline(first['command'], 200)}`) "
+                            + (f"exited {first['exit_code']}" if first["exit_code"] is not None else "did not run")
+                            + "; nothing was published (its output is in the run's generate job log)")
+    _sync_tree(work, checkout.tree)
+    try:
+        checkout.stage(git)
+        changes, modes = _staged(checkout, job.base_sha, git)
+        named = boundary.admit_output({c.path: b"" for c in changes}, {}, known_secrets(root, environ))
+        if not named.allow:
+            raise DispatchError(f"the secrets boundary refused a generated file name ({named.reason})")
+        problems, _ = check_changes(job, checkout.tree, changes, modes, read_message(raw, job, None))
+        if problems:
+            raise DispatchError("after the generate commands: " + "; ".join(problems))
+        enforce_or_log(instruction_files(job, changes), quarantine_mode, log)
+        generated = checkout.staged_patch(built, git)  # a tree id: git diff --cached takes any tree
+        paths = sorted(p for p, _ in checkout.staged_numstat(built, git))
+        whole = checkout.staged_patch(job.base_sha, git)
+    except GitError as exc:
+        raise DispatchError(str(exc)) from None
+    if len(whole.encode("utf-8")) > PATCH_MAX_BYTES:
+        raise DispatchError(f"the change with its generated files is larger than {PATCH_MAX_BYTES} bytes")
+    values = login_values(root, environ)
+    if leaks(generated, values):
+        raise DispatchError("the generated files contain a login or an app key; refusing to hand them on")
+    admitted = boundary.admit_output(added_content(checkout, job.base_sha, git), {}, known_secrets(root, environ))
+    if not admitted.allow:
+        raise DispatchError(f"the secrets boundary refused the generated files ({admitted.reason})")
+    (out_dir / GENERATED_FILE).write_text(generated, encoding="utf-8")
+    record.update(generated=_sha256_text(generated), paths=paths)
+    _write_result(out_dir / GENERATE_JSON, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    return record
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def artifact_change(artifact: Path) -> Tuple[str, bytes]:
+    """The agent job's patch and raw message, read as data."""
+    patch_path = artifact / PATCH_FILE
+    if patch_path.is_symlink() or not patch_path.is_file() or patch_path.stat().st_size > PATCH_MAX_BYTES:
+        raise DispatchError("the agent job left no usable patch")
+    message_path = artifact / MESSAGE_OUT
+    raw = b"" if message_path.is_symlink() or not message_path.is_file() else message_path.read_bytes()
+    return patch_path.read_text(encoding="utf-8"), raw
+
+
+def generated_change(job: Job, generated_dir: Optional[Path], patch: str) -> Optional[dict]:
+    """Amendment 074: for a job with ``generate`` commands, the generate job's record and patch, which must be for
+    exactly ``patch`` (A2's change); None for a job with none. Fails closed: no output, no publish."""
+    if not job.generate:
+        return None
+    if generated_dir is None:
+        raise DispatchError("this plan declares generate commands and the generate job left no output")
+    paths = {name: generated_dir / name for name in (GENERATE_JSON, GENERATED_FILE)}
+    if any(p.is_symlink() or not p.is_file() for p in paths.values()) \
+            or paths[GENERATED_FILE].stat().st_size > PATCH_MAX_BYTES:
+        raise DispatchError("this plan declares generate commands and the generate job left no usable output")
+    try:
+        record = json.loads(paths[GENERATE_JSON].read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise DispatchError("the generate job's record cannot be read") from None
+    text = paths[GENERATED_FILE].read_text(encoding="utf-8")
+    commands = [r.get("command") for r in record.get("results") or []] if isinstance(record, dict) else []
+    if not isinstance(record, dict) or record.get("job") != job.key or record.get("commit") != job.base_sha \
+            or record.get("agent_patch") != _sha256_text(patch) or record.get("generated") != _sha256_text(text) \
+            or commands != list(job.generate) or not all(r.get("passed") is True for r in record["results"]):
+        raise DispatchError("the generate job's output is not for this change and these commands")
+    return {"patch": text, "paths": [p for p in record.get("paths") or [] if isinstance(p, str)]}
+
+
+def generate_message(job: Job, paths: Sequence[str]) -> str:
+    lines = [f"Mission {job.mission_id}: A2 round {job.round}: generated files", "",
+             "Written by the plan's generate commands, run by the dispatcher on A2's change (the parent commit) with "
+             "no credential and no network (MISSION-DISPATCH-001 Amendment 074). Not written by the agent.", "",
+             "Commands:"] + [f"- {c}" for c in job.generate] + ["", "Files:"] + [f"- {p}" for p in paths or ["(none)"]]
+    return "\n".join(lines) + "\n"
+
+
+def _hand_tree(tree: Path, work: Path, run_as: Optional[str]) -> None:
+    """A copy of ``tree`` at ``work``, owned by ``run_as`` when given."""
+    if work.exists() or work.is_symlink():
+        raise DispatchError(f"{work} already exists; refusing to run the generate commands there")
+    if not run_as:
+        shutil.copytree(tree, work, symlinks=True)
+        return
+    if not AGENT_RE.fullmatch(run_as):
+        raise DispatchError(f"{run_as!r} is not a usable account name")
+    for argv in (["sudo", "-n", "cp", "-a", "--", str(tree), str(work)],
+                 ["sudo", "-n", "chown", "-R", f"{run_as}:{run_as}", "--", str(work)]):
+        done = subprocess.run(argv, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise DispatchError(f"the tree could not be handed to {run_as}: {done.stderr.strip()[:200]}")
+
+
+def _take_tree(work: Path, run_as: Optional[str]) -> None:
+    """``work`` back to this process's account, every process of ``run_as`` killed first."""
+    if not run_as:
+        return
+    subprocess.run(["sudo", "-n", "pkill", "-KILL", "-u", run_as], capture_output=True)
+    for argv in (["sudo", "-n", "chown", "-R", "--no-dereference", f"{os.getuid()}:{os.getgid()}", "--", str(work)],
+                 ["chmod", "-R", "u+rwX", "--", str(work)]):  # a folder a command left unreadable is read too
+        done = subprocess.run(argv, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise DispatchError(f"the generated tree could not be taken back: {done.stderr.strip()[:200]}")
+
+
+def _sync_tree(src: Path, dst: Path) -> None:
+    """Make ``dst``'s files ``src``'s: what ``src`` lacks is removed, what it has is copied, links as links. Neither
+    is followed through a link. A ``.git`` anywhere, or anything but a regular file, directory or link, refuses."""
+    import stat as stat_mod
+    def unreadable(exc: OSError) -> None:
+        raise DispatchError(f"the generated tree cannot be read ({exc.strerror}: {exc.filename}); refusing it")
+    wanted: Dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(src, onerror=unreadable):
+        here = Path(dirpath)
+        for name in dirnames + filenames:
+            path = here / name
+            rel = path.relative_to(src).as_posix()
+            if name == ".git":
+                raise DispatchError(f"a generate command made {rel}; refusing it")
+            mode = path.lstat().st_mode
+            kind = ("link" if stat_mod.S_ISLNK(mode) else "dir" if stat_mod.S_ISDIR(mode)
+                    else "file" if stat_mod.S_ISREG(mode) else "")
+            if not kind:
+                raise DispatchError(f"a generate command made {rel}, which is not a regular file; refusing it")
+            wanted[rel] = kind
+        dirnames[:] = [d for d in dirnames if not (here / d).is_symlink()]
+    for dirpath, dirnames, filenames in os.walk(dst, topdown=False, onerror=unreadable):
+        here = Path(dirpath)
+        for name in dirnames + filenames:
+            path = here / name
+            rel = path.relative_to(dst).as_posix()
+            is_link, is_dir = path.is_symlink(), path.is_dir() and not path.is_symlink()
+            have = "link" if is_link else "dir" if is_dir else "file"
+            if wanted.get(rel) != have:
+                shutil.rmtree(path) if have == "dir" else path.unlink()
+    for rel, kind in sorted(wanted.items()):
+        source, target = src / rel, dst / rel
+        if kind == "dir":
+            target.mkdir(exist_ok=True)
+        elif kind == "link":
+            if target.is_symlink():
+                target.unlink()
+            os.symlink(os.readlink(source), target)
+        else:
+            if target.is_symlink():
+                target.unlink()
+            shutil.copyfile(source, target, follow_symlinks=False)
+            target.chmod(0o755 if source.lstat().st_mode & 0o100 else 0o644)
 
 
 def landing_tree(review: Path, out: Path, branch: str, environ: Mapping[str, str]) -> dict:
