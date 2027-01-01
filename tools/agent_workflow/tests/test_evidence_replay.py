@@ -30,6 +30,7 @@ BOT = "example-router[bot]"
 A2, A3 = "example-a2[bot]", "example-a3[bot]"
 CHECK = "python3 check.py"
 LANDING = "python3 landing.py"
+GENERATE = "python3 gen.py"  # Amendment 074: writes app/gen.txt from app/x.txt
 REGISTRY = ("| Role | App ID | Installation ID | Status | Account ID |\n|---|---|---|---|---|\n"
             "| a1 | 1 | 11 | ACTIVE | 101 |\n| a2 | 2 | 12 | ACTIVE | 102 |\n| a3 | 3 | 13 | ACTIVE | 103 |\n")
 OFFLINE = {"sandbox_mode": "offline", "probe": lambda prefix: False}
@@ -62,7 +63,12 @@ class Mission:
     """M-DEMO-001 from start to landing. ``wants`` is what check.py accepts in app/x.txt; ``approver`` approves the
     plan; ``outside`` is a file A2 also changes."""
 
-    def __init__(self, test, wants="two\n", approver=(HITL, HITL_ID), outside=None, transcripts=False, memory=None):
+    def __init__(self, test, wants="two\n", approver=(HITL, HITL_ID), outside=None, transcripts=False, memory=None,
+                 generate=None):
+        # generate (Amendment 074): None, or what the generated commit holds: "real" (what gen.py writes), or
+        # "forged" (other bytes, sealed as they are), "other-change" (its record names another A2 change), or
+        # "unrecorded" (the generated commit is published with no dispatch.generate record)
+        self.generate = generate
         self.transcripts = transcripts  # each agent run keeps its transcript (Amendment 066)
         self.memory = memory  # role -> (notes, lessons): what each agent run was given from memory (Amendment 070)
         tmp = tempfile.TemporaryDirectory()
@@ -85,6 +91,9 @@ class Mission:
         self.write("landing.py", "import pathlib, sys\nsys.exit(0 if pathlib.Path('other.txt').is_file() and "
                                  "pathlib.Path('app/x.txt').read_text() == 'two\\n' else 1)\n")
         self.write("app/x.txt", "one\n")
+        if generate:
+            self.write("gen.py", "import pathlib\npathlib.Path('app/gen.txt').write_text("
+                                 "'from ' + pathlib.Path('app/x.txt').read_text())\n")
         self.start = self.commit("start")
         self.run("branch", f"mission/{MID}/integration")
         self.run("checkout", "-q", "-b", f"mission/{MID}/a1")
@@ -92,7 +101,8 @@ class Mission:
             "schema": "mission-v1", "mission_id": MID, "title": "Demo",
             "roles": {"A1": {"agent": "a1"}, "A2": {"agent": "a2", "runtime": "claude-code"},
                       "A3": {"agent": "a3", "runtime": "claude-code"}},
-            "build_scope": ["app/**"], "max_rounds": 2, "checks": [CHECK]}, indent=2))
+            "build_scope": ["app/**"], "max_rounds": 2, "checks": [CHECK],
+            **({"generate": [GENERATE]} if generate else {})}, indent=2))
         self.plan = self.commit("plan")
         self.m1 = self.merge(f"mission/{MID}/integration", self.plan)
         self.run("checkout", "-q", "-b", f"mission/{MID}/a2-r1", self.m1)
@@ -100,6 +110,12 @@ class Mission:
         if outside:
             self.write(outside, "not in scope\n")
         self.h2 = self.commit(f"[{MID}] A2 round 1\n\nBuilt the demo.")
+        self.agent2 = self.h2
+        if generate:  # the dispatcher's second commit: the generated files on A2's own
+            subprocess.run(["python3", "gen.py"], cwd=self.git, check=True)
+            if generate == "forged":
+                self.write("app/gen.txt", "not what gen.py writes")
+            self.h2 = self.commit(f"[{MID}] A2 round 1: generated files")
         self.m2 = self.merge(f"mission/{MID}/integration", self.h2)
         self.run("checkout", "-q", "-b", f"mission/{MID}/a3-r1", self.m2)
         self.write(f"missions/{MID}/reviews/round-1.json", json.dumps({
@@ -112,7 +128,7 @@ class Mission:
         self.landed = self.merge("main", self.h3)
         for n, sha_ in ((5, self.plan), (7, self.h2), (9, self.h3)):
             self.run("update-ref", f"refs/remotes/pull/{n}", sha_)
-        self.patch2 = self.diff(self.m1, self.h2)
+        self.patch2 = self.diff(self.m1, self.agent2)
         self.patch3 = self.diff(self.m2, self.h3)
         self.seal(approver)
         self.prs = {5: self.pr(5, f"mission/{MID}/a1", self.plan, f"mission/{MID}/integration", HITL, self.m1),
@@ -163,7 +179,8 @@ class Mission:
                        mission=MID, round_n=0, pr=5, commit=self.plan, **spec)
             rec.record(actor=BOT, account_id=None, action="router.merge", result="done", mission=MID, round_n=0, pr=5,
                        commit=self.plan, reason=f"merge PR #5 at {self.plan}", **spec)
-        self.lane("A2", 30, self.m1, self.patch2, A2, 7, self.h2)
+        self.lane("A2", 30, self.m1, self.patch2, A2, 7, self.h2,
+                  generated=self.diff(self.agent2, self.h2) if self.generate else None)
         r2 = chain("gh-31-1-router")
         r2.record(actor=BOT, account_id=None, action="router.decision", result="done", reason="merge: ok",
                   mission=MID, round_n=1, pr=7, commit=self.h2, **spec)
@@ -186,7 +203,7 @@ class Mission:
         self.store = self.root / "store"
         self.listing.copy_to(self.store)
 
-    def lane(self, role, run, base, patch, actor, pr, head, checks=False):
+    def lane(self, role, run, base, patch, actor, pr, head, checks=False, generated=None):
         chains = self.root / "chains"
         lane = f"{MID}-{role}-r1"
         common = dict(mission=MID, round_n=1, authority_kind="plan", authority_ref=f"{MID} {role} round 1")
@@ -226,6 +243,12 @@ class Mission:
                      outputs={transcript.NAME: sha(steps)}, **common)
         a.record(actor="mission-dispatch", account_id=None, action="dispatch.collect", result="done", commit=base,
                  outputs={"change.patch": sha(patch)}, **common)
+        if generated is not None and self.generate != "unrecorded":  # as the generate job records it (Amendment 074)
+            g = producer.Recorder(chains / f"gh-{run}-1-generate-{lane}", f"gh-{run}-1-generate-{lane}")
+            agent_patch = sha(patch) if self.generate != "other-change" else sha(b"another change")
+            g.record(actor="mission-dispatch", account_id=None, action="dispatch.generate", result="done",
+                     commit=base, inputs={"change.patch": agent_patch},
+                     outputs={"generated.patch": sha(generated), "generate.json": sha(b"{}")}, **common)
         p = producer.Recorder(chains / f"gh-{run}-1-publish-{lane}", f"gh-{run}-1-publish-{lane}")
         p.record(actor=actor, account_id=None, action="dispatch.publish", result="done", pr=pr, commit=base,
                  outputs={"commit": text_digest(head)}, **common)
@@ -398,6 +421,49 @@ class ReplayTests(unittest.TestCase):
         self.assertIn("docs/y.txt is outside the approved build_scope", first["detail"])
         self.assertEqual(steps(report)["router: PR #7 (A2 round 1)"]["result"], replay.DIVERGED,
                          "the router's own gate refuses it too")
+
+
+class GenerateReplayTests(unittest.TestCase):
+    """Amendment 074: a stage whose plan has generate commands: A2's commit, then the generated files."""
+
+    def test_vector_320_a_generated_stage_is_rebuilt_and_its_commands_rerun(self):
+        m = Mission(self, generate="real")
+        report = m.replay(m.summon())
+        self.assertEqual(report["result"], "REPRODUCED", report["first_divergence"])
+        done = steps(report, replay.REPRODUCED)
+        self.assertIn(f"A2's own commit {m.agent2[:12]} is rebuilt", done["A2 round 1 (gh-30-1)"]["detail"])
+        self.assertIn("write exactly the generated files", done["generate: A2 round 1"]["detail"])
+        self.assertIn("A2 round 1 (gh-30-1): the dispatcher's gates", done)
+
+    def test_vector_320_the_pack_carries_both_parts(self):
+        m = Mission(self, generate="real")
+        pack = m.summon(7)
+        man = json.loads((pack / "manifest.json").read_text())
+        stage = next(x for x in man["stages"] if x["role"] == "A2")
+        self.assertTrue(stage["change"]["proven"])
+        self.assertTrue(stage["generated"]["proven"])
+        self.assertEqual((pack / stage["generated"]["path"]).read_bytes(), m.diff(m.agent2, m.h2))
+        self.assertEqual(stage["problems"], [])
+
+    def test_vector_321_generated_files_the_commands_do_not_write_diverge(self):
+        m = Mission(self, generate="forged")
+        report = m.replay(m.summon())
+        self.assertEqual(report["result"], "DIVERGED")
+        self.assertEqual(report["first_divergence"]["step"], "generate: A2 round 1")
+        self.assertIn("write other files than the sealed ones", report["first_divergence"]["detail"])
+
+    def test_vector_321_a_generate_record_for_another_change_diverges(self):
+        m = Mission(self, generate="other-change")
+        report = m.replay(m.summon())
+        self.assertEqual(report["result"], "DIVERGED")
+        self.assertEqual(report["first_divergence"]["step"], "A2 round 1 (gh-30-1)")
+        self.assertIn("not for the sealed A2 change", report["first_divergence"]["detail"])
+
+    def test_vector_321_a_generated_commit_with_no_generate_record_diverges(self):
+        m = Mission(self, generate="unrecorded")
+        report = m.replay(m.summon())
+        self.assertEqual(report["result"], "DIVERGED")
+        self.assertEqual(report["first_divergence"]["step"], "A2 round 1 (gh-30-1)")
 
 
 class SandboxTests(unittest.TestCase):

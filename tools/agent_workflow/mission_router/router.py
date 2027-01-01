@@ -30,7 +30,7 @@ from evidence import producer as evidence_producer
 from mission_dispatch import lessons as lessons_mod, login, permissions, quarantine, secscan, supply_chain
 from mission_dispatch.quarantine import inline as quarantined  # §5, Amendment 012: agent text the router posts
 from .github import GitHub, GitHubError
-from .model import is_literal_glob
+from .model import effective_model, is_literal_glob
 from .model import (
     AGENT_RE,
     BOT_LOGIN_RE,
@@ -2039,7 +2039,8 @@ def _who(manifest: Manifest, role: str, identities: Dict[str, str]) -> Tuple[str
 
 
 def _runtime_note(manifest: Manifest, role: str) -> str:
-    runtime, model = manifest.roles[role].runtime, manifest.roles[role].model
+    runtime = manifest.roles[role].runtime
+    model = effective_model(runtime, manifest.roles[role].model)
     return (f" The Mission Agent workflow starts it as `{runtime}`" + (f" with model `{model}`." if model else ".") if runtime
             else " The plan names no runtime, so nothing starts it automatically.")
 

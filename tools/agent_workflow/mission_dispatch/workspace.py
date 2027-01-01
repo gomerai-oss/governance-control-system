@@ -174,6 +174,18 @@ class Checkout:
     def head(self, env: Mapping[str, str]) -> str:
         return self._git("rev-parse", "HEAD", env=env).strip()
 
+    def write_tree(self, env: Mapping[str, str]) -> str:
+        """The tree the index holds now."""
+        return self._git("write-tree", env=env).strip()
+
+    def commit_tree(self, tree: str, parent: str, message: str, env: Mapping[str, str]) -> str:
+        """A commit of ``tree`` on ``parent`` as the configured author, without touching the index or HEAD."""
+        return self._git("commit-tree", tree, "-p", parent, "-F", "-", env=env, stdin=message).strip()
+
+    def set_head(self, commit: str, env: Mapping[str, str]) -> None:
+        """Move the checked-out branch to ``commit``."""
+        self._git("update-ref", "HEAD", commit, env=env)
+
     def push(self, branch: str, env: Mapping[str, str]) -> None:
         """Create ``branch`` on the remote. Never forced: an existing branch makes this fail."""
         self._git("push", "--quiet", "--no-verify", "origin", f"HEAD:refs/heads/{branch}", env=env)

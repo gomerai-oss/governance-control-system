@@ -1,5 +1,6 @@
 """One pipeline serving many repositories: the dispatcher's part (MISSION-DISPATCH-001 Amendment 072, with
-MISSION-ROUTER-001 Amendment 030). Vectors 310 to 313. Placeholder repositories and accounts only."""
+MISSION-ROUTER-001 Amendment 030). Vectors 310 to 313, and 324 (Amendment 075). Placeholder repositories and
+accounts only."""
 
 from __future__ import annotations
 
@@ -260,6 +261,76 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual((kw["hub"], kw["hub_branch"]), (hub, "main"))
         self.assertEqual(read, [hub], "this workflow's own runs are the hub's")
         self.assertEqual(out[-1], SERVED, "every job it plans names the served repository")
+
+
+class LandingConfigTests(unittest.TestCase):
+    """Vector 324 (Amendment 075): a served repository's A3 job runs that repository's own landing checks, never the
+    hub's, in every step that names them: the landing tree, the checks, the baseline due check and the baseline."""
+
+    HUB_CHECKS = ["hub-only-check"]
+
+    def config(self, **entry):
+        return {**hub_config(**entry), "landing_checks": list(self.HUB_CHECKS)}
+
+    def a3(self, repo):
+        return dataclasses.replace(tmd.plan(survey("M-APP-001", repo))[0][0], role="A3", agent="a3", login=tmd.A3B)
+
+    def run_steps(self, job, config):
+        """The landing checks each of the four steps hands on, for ``job`` under ``config``."""
+        seen = {}
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, root, True)
+        info = root / "landing.json"
+        info.write_text(json.dumps({"branch": job.landing_branch, "head": HEAD, "merged": True, "error": ""}))
+        tree = mock.Mock(return_value={"branch": job.landing_branch, "head": HEAD, "merged": True, "error": ""})
+
+        def checks(*a, landing=None, **kw):
+            seen["checks"] = tuple(landing["commands"]) if landing else ()
+            return []
+
+        def due(_job, _checks, commands):
+            seen["baseline-due"] = tuple(commands)
+            return "", []
+
+        def baseline(_job, _root, _checks, _out, _env, commands, run_as=None):
+            seen["baseline"] = tuple(commands)
+            return {"results": []}
+
+        with mock.patch.dict(os.environ, {"JOB": json.dumps(job.to_dict())}), \
+                mock.patch.object(cli, "load_config", return_value=config), \
+                mock.patch.object(cli, "landing_tree", tree), mock.patch.object(cli, "run_checks", checks), \
+                mock.patch.object(cli, "baseline_due", due), mock.patch.object(cli, "run_baseline", baseline), \
+                mock.patch.object(cli, "_output"), mock.patch.object(cli, "_log"):
+            cli.cmd_landing_tree(SimpleNamespace(review=str(root), out=str(root / "out"), info=str(root / "t.json")))
+            seen["landing-tree"] = tree.called
+            cli.cmd_checks(SimpleNamespace(root=str(root), out=str(root / "c"), timeout=30, run_as=None,
+                                           landing_info=str(info), landing_root=str(root)))
+            cli.cmd_baseline_due(SimpleNamespace(checks=str(root / "c")))
+            cli.cmd_baseline(SimpleNamespace(root=str(root), checks=str(root / "c"), out=str(root / "b"), run_as=None))
+        return seen
+
+    def test_v324_a_served_repository_runs_its_own_landing_checks(self):
+        seen = self.run_steps(self.a3(SERVED), self.config(landing_checks=["app-check"]))
+        self.assertEqual(seen, {"landing-tree": True, "checks": ("app-check",), "baseline-due": ("app-check",),
+                                "baseline": ("app-check",)})
+
+    def test_v324_a_served_repository_without_landing_checks_runs_none_of_the_hubs(self):
+        seen = self.run_steps(self.a3(SERVED), self.config())
+        self.assertEqual(seen, {"landing-tree": False, "checks": (), "baseline-due": (), "baseline": ()})
+
+    def test_v324_the_hubs_own_mission_runs_the_hubs_landing_checks(self):
+        hub = tuple(self.HUB_CHECKS)
+        seen = self.run_steps(self.a3(""), self.config(landing_checks=["app-check"]))
+        self.assertEqual(seen, {"landing-tree": True, "checks": hub, "baseline-due": hub, "baseline": hub})
+
+    def test_v324_a_job_naming_a_repository_the_hub_does_not_serve_is_refused(self):
+        job = self.a3("acme-org/other")
+        for step, call in (("landing-tree", lambda: cli.cmd_landing_tree(SimpleNamespace(review="r", out="o", info="i"))),
+                           ("baseline-due", lambda: cli.cmd_baseline_due(SimpleNamespace(checks="c")))):
+            with self.subTest(step), mock.patch.dict(os.environ, {"JOB": json.dumps(job.to_dict())}), \
+                    mock.patch.object(cli, "load_config", return_value=self.config()), \
+                    self.assertRaisesRegex(DispatchError, "not a repository this hub serves"):
+                call()
 
 
 if __name__ == "__main__":

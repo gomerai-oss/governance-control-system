@@ -52,6 +52,7 @@ ACTIONS: Mapping[str, str] = {
     "dispatch.run": "write",
     "dispatch.egress": "decide",
     "dispatch.collect": "read",
+    "dispatch.generate": "write",  # Amendment 074: the plan's generate commands on A2's change
     "dispatch.publish": "write",
     "dispatch.report": "send",
     "dispatch.refusal": "refuse",

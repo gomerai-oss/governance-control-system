@@ -284,7 +284,7 @@ class RoleModelTests(unittest.TestCase):
     def test_stage_comment_names_the_model(self):
         from mission_router.router import _runtime_note
         m = parse_manifest(self.doc({"runtime": "claude-code", "model": "sonnet"}, {"runtime": "cursor-cli"}), MID)
-        self.assertIn("starts it as `claude-code` with model `sonnet`.", _runtime_note(m, "A2"))
+        self.assertIn("starts it as `claude-code` with model `claude-sonnet-5-5`.", _runtime_note(m, "A2"))
         self.assertTrue(_runtime_note(m, "A3").endswith("starts it as `cursor-cli`."))
 
 

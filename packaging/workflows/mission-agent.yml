@@ -25,6 +25,11 @@ name: Mission Agent
 #   Its way out is the egress proxy (blast radius, MISSION-DISPATCH-001 §3h). Under
 #   "enforce" it runs as its own account, mission-agent, whose network reaches only that
 #   proxy, with the runtimes, the tooling and the job outside the runner's home.
+# - generate (A2, only when the plan names generate commands; Amendment 074): its own
+#   VM. The reader token is used only by the checkout action. A2's patch is applied as
+#   data; the plan's commands run on it as a separate unprivileged account with an empty
+#   environment and the network closed, in a copy with no git history; the whole change
+#   is checked again and only the generated part goes on to publish.
 # - publish: a separate VM running only the default branch's code. Its environment
 #   (mission-agent-<agent>, deployable from the default branch only) holds that one
 #   agent's App key. It re-checks the patch on a fresh clone, then pushes the stage
@@ -736,9 +741,129 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
+  # Amendment 074: the plan's generate commands, on A2's change. Its own VM with no credential where they run: the
+  # reader token is used only by the checkout action; the commands run as an unprivileged account with an empty
+  # environment and the network closed, in a copy of the tree with no git history. What they wrote goes to publish,
+  # which applies it on top of A2's change, checks the whole change again and commits it separately.
+  generate:
+    name: generate ${{ matrix.job.mission_id }} ${{ matrix.job.role }} r${{ matrix.job.round }}
+    needs: [plan, agent]
+    if: ${{ !cancelled() && needs.plan.outputs.count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: mission-served-reader  # the reader App's key: a served repository, read only (Amendment 031)
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      JOB: ${{ toJSON(matrix.job) }}
+    steps:
+      - name: Check out the default branch's tooling
+        if: join(matrix.job.generate, '') != ''
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Check the machine is a GitHub-hosted runner or declared (MISSION-DISPATCH-001 §3h item 6)
+        if: join(matrix.job.generate, '') != ''
+        env:
+          SUBSTRATE_RUNNER: ${{ runner.environment }}
+        run: python3 -B -m mission_router.substrate
+
+      - name: Start this job's evidence chain (MISSION-DISPATCH-001 §3m, ring 6)
+        if: join(matrix.job.generate, '') != ''
+        env:
+          LANE: ${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+        run: |
+          install -d -m 0700 "$RUNNER_TEMP/evidence"
+          echo "EVIDENCE_DIR=$RUNNER_TEMP/evidence" >> "$GITHUB_ENV"
+          echo "EVIDENCE_RUN=gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-generate-$LANE" >> "$GITHUB_ENV"
+
+      - name: Fetch the agent's change
+        id: fetch
+        if: join(matrix.job.generate, '') != ''
+        continue-on-error: true  # none when the agent failed or the lane was not due; report handles it
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: change-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/artifact
+
+      - name: Name the job's repository (this hub's, or one it serves; MISSION-ROUTER-001 Amendment 031)
+        id: target
+        if: join(matrix.job.generate, '') != '' && steps.fetch.outcome == 'success'
+        env:
+          JOB_REPO: ${{ matrix.job.repo }}
+        run: python3 -B -m mission_router.served target --repo "$JOB_REPO"
+
+      - name: Mint the reader App's token for a served repository (read only; MISSION-ROUTER-001 Amendment 031)
+        id: reader
+        if: steps.target.outputs.served == 'true' && steps.fetch.outcome == 'success'
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.SERVED_READER_APP_ID }}
+          private-key: ${{ secrets.SERVED_READER_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-contents: read
+
+      - name: Check out the commit A2 started from
+        if: steps.fetch.outcome == 'success'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: ${{ matrix.job.repo || github.repository }}
+          token: ${{ steps.reader.outputs.token || github.token }}
+          ref: ${{ matrix.job.base_sha }}
+          path: source
+          persist-credentials: false
+
+      # The commands are code the plan names, run on what A2 wrote: they must not reach the runner's processes,
+      # whose environment holds the token Actions uses for artifacts.
+      - name: Run the generate commands as an unprivileged account (no credential, no network)
+        if: steps.fetch.outcome == 'success'
+        run: |
+          sudo useradd --create-home --shell /bin/bash mission-checks
+          sudo install -d -o root -g root -m 755 /srv/mission-generate  # both accounts reach it; neither owns it
+          python3 -m mission_dispatch generate --artifact "$RUNNER_TEMP/artifact" --source source \
+            --root "$RUNNER_TEMP/generate" --work /srv/mission-generate/work --out "$RUNNER_TEMP/generated" \
+            --run-as mission-checks --timeout 2400 --refusal "$RUNNER_TEMP/refusal/refusal.txt"
+          sudo pkill -KILL -u mission-checks || true
+          if pgrep -u mission-checks >/dev/null; then echo "::error::generate processes survived"; exit 1; fi
+
+      - name: Hand the generated files to the publish job
+        if: steps.fetch.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: generated-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/generated
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Hand a refusal to the report job (it names what was refused)
+        if: failure() && steps.fetch.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: refusal-generate-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/refusal/refusal.txt
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Keep this job's evidence chain (MISSION-DISPATCH-001 §3m)
+        if: always() && join(matrix.job.generate, '') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: evidence-generate-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: ignore
+          retention-days: 90
+
   publish:
     name: publish ${{ matrix.job.mission_id }} ${{ matrix.job.role }} r${{ matrix.job.round }}
-    needs: [plan, agent, baseline]
+    needs: [plan, agent, baseline, generate]
     if: ${{ !cancelled() && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -782,6 +907,14 @@ jobs:
         with:
           name: change-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
           path: ${{ runner.temp }}/artifact
+
+      - name: Fetch the generated files (a plan's generate commands; Amendment 074)
+        if: steps.fetch.outcome == 'success' && join(matrix.job.generate, '') != ''
+        continue-on-error: true  # without them publish refuses a job whose plan declares generate commands
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: generated-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/generated
 
       - name: Fetch the checks results (an A3 PASS needs every check to have exited 0)
         if: steps.fetch.outcome == 'success' && matrix.job.role == 'A3'
@@ -843,7 +976,7 @@ jobs:
         run: >-
           python3 -m mission_dispatch publish --repo "$GITHUB_REPOSITORY"
           --root "$RUNNER_TEMP/publish" --artifact "$RUNNER_TEMP/artifact"
-          --checks "$RUNNER_TEMP/checks" --refusal "$RUNNER_TEMP/refusal/refusal.txt"
+          --checks "$RUNNER_TEMP/checks" --generated "$RUNNER_TEMP/generated" --refusal "$RUNNER_TEMP/refusal/refusal.txt"
 
       - name: Hand a refusal to the report job (it names what was refused)
         if: failure() && steps.fetch.outcome == 'success'
@@ -865,7 +998,7 @@ jobs:
 
   report:
     name: report ${{ matrix.job.mission_id }} ${{ matrix.job.role }} r${{ matrix.job.round }}
-    needs: [plan, publisher, checks, agent, publish]
+    needs: [plan, publisher, checks, agent, generate, publish]
     if: ${{ !cancelled() && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -943,6 +1076,13 @@ jobs:
           name: refusal-collect-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
           path: ${{ runner.temp }}/refusal-collect
 
+      - name: Fetch a refusal by the generate step (Amendment 074)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: refusal-generate-${{ matrix.job.mission_id }}-${{ matrix.job.role }}-r${{ matrix.job.round }}
+          path: ${{ runner.temp }}/refusal-generate
+
       - name: Fetch a refusal by the publish step
         continue-on-error: true  # none unless publish refused the change
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -970,7 +1110,8 @@ jobs:
           SERVED_TOKEN: ${{ steps.router_app.outputs.token }}
         run: >-
           python3 -m mission_dispatch report --repo "$GITHUB_REPOSITORY" --lessons "$RUNNER_TEMP/lessons/lessons.json"
-          --refusal "$RUNNER_TEMP/refusal-collect/refusal.txt" --refusal "$RUNNER_TEMP/refusal-publish/refusal.txt"
+          --refusal "$RUNNER_TEMP/refusal-collect/refusal.txt" --refusal "$RUNNER_TEMP/refusal-generate/refusal.txt"
+          --refusal "$RUNNER_TEMP/refusal-publish/refusal.txt"
           --drafts "$RUNNER_TEMP/drafts/app-drafts.json" --not-started "$RUNNER_TEMP/not-started/not-started.txt"
           --refusal "$RUNNER_TEMP/cannot-publish/refusal.txt"
 

@@ -124,10 +124,12 @@ jobs:
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
             git -C tooling fetch --quiet --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*' || true
 
-      - name: Name the repositories this hub serves (MISSION-ROUTER-001 Amendments 030 and 031)
+      # MISSION-ROUTER-001 Amendment 033: the repositories it serves and the ones it retired (config.json
+      # retired_served), whose commits records made while they were served still name. Only this workflow lists them.
+      - name: Name the repositories this hub serves or retired (MISSION-ROUTER-001 Amendments 030, 031 and 033)
         id: served
         if: steps.store.outputs.full != ''
-        run: python3 -B -m mission_router.served list
+        run: python3 -B -m mission_router.served verify-list
 
       - name: Mint the reader App's token for them (read only, their code and PRs)
         id: reader

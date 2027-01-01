@@ -1,4 +1,4 @@
-"""One pipeline serving many repositories: the router's part (MISSION-ROUTER-001 Amendment 030). Vectors 150 to 153.
+"""One pipeline serving many repositories: the router's part (MISSION-ROUTER-001 Amendment 030). Vectors 150 to 153, and 158 (Amendment 033).
 Placeholder repositories and accounts only."""
 
 from __future__ import annotations
@@ -75,6 +75,49 @@ class ConfigTests(unittest.TestCase):
                          "the hub's registry and HITL serve every repository")
         with self.assertRaises(served.ServedError):
             served.effective(cfg, "acme-org/other")
+
+
+class RetiredServedTests(unittest.TestCase):
+    """Vector 158 (Amendment 033): a repository the hub no longer serves stays in what Evidence Verify clones, and in
+    nothing else."""
+
+    RETIRED = "acme-org/old"
+
+    def cfg(self, **retired):
+        return {**hub_config(), "retired_served": {self.RETIRED: {"default_branch": "main", **retired}}}
+
+    def test_v158_the_verifier_lists_served_and_retired_but_the_pipeline_lists_only_served(self):
+        cfg = self.cfg()
+        self.assertEqual(served.repos(cfg), (SERVED,))
+        self.assertEqual(served.retired(cfg), (self.RETIRED,))
+        self.assertEqual(served.verify_repos(cfg), tuple(sorted((SERVED, self.RETIRED))))
+        self.assertEqual(served.retired_branches(self.cfg(landing_branches=["rel"]), self.RETIRED), ["main", "rel"])
+        for key in ("retired_served", "served_repos"):
+            self.assertNotIn(key, served.effective(cfg, SERVED), "a served repository inherits neither list")
+        self.assertEqual(served.retired(hub_config()), ())
+        self.assertEqual(served.verify_repos(hub_config()), (SERVED,))
+
+    def test_v158_the_command_prints_the_verifiers_list_and_leaves_list_alone(self):
+        for command, names in (("list", "app"), ("verify-list", "app,old")):
+            with self.subTest(command), mock.patch("mission_router.router.load_config", return_value=self.cfg()), \
+                    mock.patch("builtins.print") as shown, mock.patch.dict("os.environ", {"GITHUB_OUTPUT": ""}):
+                self.assertEqual(served.main([command]), 0)
+            printed = [c.args[0] for c in shown.call_args_list]
+            self.assertIn(f"names={names}", printed)
+            self.assertIn(f"count={len(names.split(','))}", printed)
+
+    def test_v158_a_bad_list_is_refused(self):
+        base = hub_config()
+        for name, bad in {
+            "not a map": {"retired_served": [self.RETIRED]},
+            "not owner/name": {"retired_served": {"old": {"default_branch": "main"}}},
+            "no default branch": {"retired_served": {self.RETIRED: {}}},
+            "an unknown setting": {"retired_served": {self.RETIRED: {"default_branch": "main", "lessons": {}}}},
+            "still served": {"retired_served": {SERVED: {"default_branch": "main"}}},
+            "another owner": {"retired_served": {"other-org/old": {"default_branch": "main"}}},
+        }.items():
+            with self.subTest(name), self.assertRaises(served.ServedError):
+                served.verify_repos({**base, **bad})
 
 
 class RouterTests(tr.RouterLoopTests):
